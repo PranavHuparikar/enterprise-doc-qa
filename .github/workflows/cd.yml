@@ -1,0 +1,192 @@
+name: CD
+
+# Runs on every push to main (after CI passes) and on manual trigger.
+# CI is a separate workflow (ci.yml) — both run on push to main.
+# The `environment: production` gate below requires a human approval in
+# GitHub → Settings → Environments → production before the deploy job runs.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:    # Allow manual trigger from the GitHub Actions UI
+
+# Required GitHub repository secrets (Settings → Secrets and variables → Actions):
+#   AWS_REGION         — e.g. us-east-1
+#   AWS_ACCOUNT_ID     — 12-digit AWS account number
+#   ECR_API_REPO       — ECR repository name for the API image (e.g. enterprise-doc-qa-api)
+#   ECR_UI_REPO        — ECR repository name for the UI image (e.g. enterprise-doc-qa-ui)
+#   EKS_CLUSTER_NAME   — EKS cluster name (e.g. enterprise-doc-qa-cluster)
+#
+# Required AWS setup (one-time, done outside this workflow):
+#   1. Create an OIDC identity provider in IAM for your EKS cluster's GitHub Actions connection:
+#      Provider URL: https://token.actions.githubusercontent.com
+#      Audience:     sts.amazonaws.com
+#
+#   2. Create an IAM role named "github-actions-deploy-role" with trust policy:
+#      {
+#        "Version": "2012-10-17",
+#        "Statement": [{
+#          "Effect": "Allow",
+#          "Principal": { "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com" },
+#          "Action": "sts:AssumeRoleWithWebIdentity",
+#          "Condition": {
+#            "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+#            "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:YOUR_ORG/YOUR_REPO:ref:refs/heads/main" }
+#          }
+#        }]
+#      }
+#
+#   3. Attach these policies to the role:
+#      - AmazonEC2ContainerRegistryPowerUser  (push images to ECR)
+#      - Custom inline policy for EKS:
+#        { "Effect": "Allow", "Action": ["eks:DescribeCluster"], "Resource": "*" }
+#      - The role also needs kubectl permissions via the EKS aws-auth ConfigMap:
+#        kubectl edit configmap aws-auth -n kube-system
+#        # Add under mapRoles:
+#        # - rolearn: arn:aws:iam::ACCOUNT_ID:role/github-actions-deploy-role
+#        #   username: github-actions
+#        #   groups: [system:masters]   # or a more restricted RBAC group
+
+jobs:
+  deploy:
+    name: Build → Push to ECR → Deploy to EKS
+    runs-on: ubuntu-latest
+    environment: production    # Requires manual approval in GitHub Environments settings
+
+    permissions:
+      id-token: write   # REQUIRED: lets this job request an OIDC token from GitHub
+      contents: read    # REQUIRED: lets actions/checkout read the repo
+
+    steps:
+      # ── 1. Checkout ──────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. AWS Authentication (OIDC — no long-lived access keys) ─────────────
+      # GitHub's OIDC provider issues a short-lived token. AWS STS validates it
+      # against the registered identity provider and returns temporary credentials
+      # for the deploy role. No AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY needed.
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-deploy-role
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # ── 3. ECR Login ─────────────────────────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── 4. Compute image URIs ─────────────────────────────────────────────────
+      # Tag with the exact git SHA so every image is immutable and rollbacks are
+      # deterministic: kubectl set image ... api=ECR_URI:PREVIOUS_SHA
+      - name: Set image URIs
+        id: vars
+        run: |
+          REGISTRY="${{ steps.login-ecr.outputs.registry }}"
+          echo "api_image=${REGISTRY}/${{ secrets.ECR_API_REPO }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "ui_image=${REGISTRY}/${{ secrets.ECR_UI_REPO }}:${{ github.sha }}"  >> "$GITHUB_OUTPUT"
+          echo "api_latest=${REGISTRY}/${{ secrets.ECR_API_REPO }}:latest"          >> "$GITHUB_OUTPUT"
+          echo "ui_latest=${REGISTRY}/${{ secrets.ECR_UI_REPO }}:latest"            >> "$GITHUB_OUTPUT"
+
+      # ── 5. Build and push API image ───────────────────────────────────────────
+      # Two tags: SHA (immutable, for this deploy) + latest (mutable, for reference).
+      # BuildKit layer caching is not configured here for simplicity; add
+      # --cache-from / --cache-to for faster builds on large Dockerfiles.
+      - name: Build and push API image
+        run: |
+          docker build \
+            -t "${{ steps.vars.outputs.api_image }}" \
+            -t "${{ steps.vars.outputs.api_latest }}" \
+            -f Dockerfile .
+          docker push "${{ steps.vars.outputs.api_image }}"
+          docker push "${{ steps.vars.outputs.api_latest }}"
+
+      # ── 6. Build and push UI image ────────────────────────────────────────────
+      - name: Build and push UI image
+        run: |
+          docker build \
+            -t "${{ steps.vars.outputs.ui_image }}" \
+            -t "${{ steps.vars.outputs.ui_latest }}" \
+            -f Dockerfile.ui .
+          docker push "${{ steps.vars.outputs.ui_image }}"
+          docker push "${{ steps.vars.outputs.ui_latest }}"
+
+      # ── 7. Configure kubectl for EKS ─────────────────────────────────────────
+      # Downloads and merges the EKS cluster's kubeconfig into ~/.kube/config.
+      # Uses the OIDC credentials from step 2 — no separate kubeconfig secret needed.
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --name "${{ secrets.EKS_CLUSTER_NAME }}" \
+            --region "${{ secrets.AWS_REGION }}"
+
+      # ── 8. Patch image tags in manifests ─────────────────────────────────────
+      # deployment.yaml uses placeholder tags (enterprise-doc-qa-api:latest).
+      # Replace them with the real ECR URI + SHA tag so the deploy is pinned
+      # to this exact build. The change is in-memory on the CI runner — the
+      # committed manifests always stay as templates.
+      - name: Patch deployment manifest with ECR image URIs
+        run: |
+          sed -i "s|enterprise-doc-qa-api:latest|${{ steps.vars.outputs.api_image }}|g" k8s/deployment.yaml
+          sed -i "s|enterprise-doc-qa-ui:latest|${{ steps.vars.outputs.ui_image }}|g"  k8s/deployment.yaml
+
+      # ── 9. Apply Kubernetes manifests ─────────────────────────────────────────
+      # Order matters:
+      #   ConfigMap and ExternalSecret first — pods that start before their
+      #   ConfigMap or Secret exists fail immediately with CreateContainerConfigError.
+      #   ESO processes the ExternalSecret and creates/updates the K8s Secret
+      #   before the Deployment rolls out new pods.
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f k8s/configmap.yaml
+          kubectl apply -f k8s/external-secret.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/hpa.yaml
+          kubectl apply -f k8s/ingress.yaml
+
+      # ── 10. Wait for rollout to complete ──────────────────────────────────────
+      # Blocks until all new API pods pass their readiness probes.
+      # 300s budget: BGE-M3 download (~45s first pull) + model load (~20s) +
+      # startupProbe window (90s) + buffer.
+      # If rollout stalls (bad image, OOM, probe failure), this exits non-zero
+      # and the workflow fails — alerting the team before bad pods serve traffic.
+      - name: Wait for API rollout
+        run: kubectl rollout status deployment/enterprise-doc-qa-api --timeout=300s
+
+      - name: Wait for UI rollout
+        run: kubectl rollout status deployment/enterprise-doc-qa-ui --timeout=120s
+
+      # ── 11. Smoke test ────────────────────────────────────────────────────────
+      # Wait 15s for the AWS load balancer to route traffic to new pods,
+      # then hit /health and assert the response shows status=healthy.
+      # This catches the class of bug where pods pass K8s probes but the
+      # application itself is serving degraded responses (e.g. embedding model
+      # failed to load, Pinecone unreachable).
+      - name: Smoke test /health endpoint
+        run: |
+          sleep 15
+          INGRESS_HOST=$(kubectl get ingress enterprise-doc-qa-ingress \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Ingress hostname: ${INGRESS_HOST}"
+          curl --fail --silent --max-time 15 "http://${INGRESS_HOST}/health" \
+            | python3 -c "
+          import sys, json
+          d = json.load(sys.stdin)
+          print('Health response:', json.dumps(d, indent=2))
+          assert d.get('status') == 'healthy', f'Expected healthy, got: {d}'
+          print('Smoke test passed.')
+          "
+
+      # ── 12. Post-deploy summary ───────────────────────────────────────────────
+      - name: Print deploy summary
+        if: always()
+        run: |
+          echo "=== Deploy Summary ==="
+          echo "Git SHA:    ${{ github.sha }}"
+          echo "API image:  ${{ steps.vars.outputs.api_image }}"
+          echo "UI image:   ${{ steps.vars.outputs.ui_image }}"
+          echo "Cluster:    ${{ secrets.EKS_CLUSTER_NAME }}"
+          echo "Region:     ${{ secrets.AWS_REGION }}"
+          kubectl get pods -l app=enterprise-doc-qa

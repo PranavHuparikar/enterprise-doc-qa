@@ -1,0 +1,43 @@
+# ── Python ────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ── Virtual environment (never copy into image — pip installs fresh) ──────────
+venv/
+env/
+.venv/
+
+# ── Secrets (injected at runtime via --env-file or docker compose) ────────────
+.env
+*.env
+
+# ── Local data (mounted as volumes at runtime, not baked into image) ──────────
+chroma_db/
+uploads/
+data/
+
+# ── Dev / test artefacts ──────────────────────────────────────
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.log
+
+# ── IDE ───────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+
+# ── OS ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Git ───────────────────────────────────────────────────────
+.git/
+.gitignore

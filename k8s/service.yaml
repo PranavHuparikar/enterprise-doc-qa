@@ -1,0 +1,43 @@
+---
+# ── API Service (internal) ────────────────────────────────────────────────────
+# ClusterIP: accessible only within the cluster.
+# The Ingress controller routes external traffic here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: enterprise-doc-qa-api-svc
+  namespace: default
+  labels:
+    app: enterprise-doc-qa
+    component: api
+spec:
+  type: ClusterIP
+  selector:
+    app: enterprise-doc-qa
+    component: api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+# ── UI Service (internal) ─────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: enterprise-doc-qa-ui-svc
+  namespace: default
+  labels:
+    app: enterprise-doc-qa
+    component: ui
+spec:
+  type: ClusterIP
+  selector:
+    app: enterprise-doc-qa
+    component: ui
+  ports:
+    - name: http
+      port: 8501
+      targetPort: 8501
+      protocol: TCP

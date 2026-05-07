@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: enterprise-doc-qa-config
+  namespace: default
+  labels:
+    app: enterprise-doc-qa
+data:
+  # ── App ──────────────────────────────────────────────────────────
+  DEBUG: "false"
+  LOG_LEVEL: "INFO"
+
+  # ── LLM ──────────────────────────────────────────────────────────
+  LLM_PROVIDER: "openai"
+  LLM_MODEL: "gpt-4o-mini"
+  LLM_TEMPERATURE: "0.1"
+  LLM_MAX_TOKENS: "2048"
+
+  # ── Embeddings ────────────────────────────────────────────────────
+  EMBEDDING_MODEL: "BAAI/bge-m3"
+  EMBEDDING_DEVICE: "cpu"
+
+  # ── Vector Store ──────────────────────────────────────────────────
+  VECTOR_STORE_TYPE: "pinecone"
+  PINECONE_INDEX_NAME: "enterprise-rag"
+  PINECONE_CLOUD: "aws"
+  PINECONE_REGION: "us-east-1"
+
+  # ── Chunking ──────────────────────────────────────────────────────
+  CHUNK_SIZE: "512"
+  CHUNK_OVERLAP: "128"
+
+  # ── Retrieval ─────────────────────────────────────────────────────
+  RETRIEVAL_TOP_K: "5"
+  RETRIEVAL_SCORE_THRESHOLD: "0.15"
+
+  # ── Phase 2 Improvements ─────────────────────────────────────────
+  ENABLE_RERANKING: "true"
+  RERANKER_TYPE: "cross_encoder"
+  RERANKER_CANDIDATE_K: "20"
+  ENABLE_SEMANTIC_CACHE: "true"
+  CACHE_SIMILARITY_THRESHOLD: "0.92"
+  CACHE_TTL_SECONDS: "3600"
+  CACHE_MAX_ENTRIES: "500"
+  ENABLE_QUERY_OPTIMIZATION: "false"
+  ENABLE_GUARDRAILS: "true"
+  ENABLE_FAITHFULNESS_CHECK: "true"
+  FAITHFULNESS_THRESHOLD: "0.6"
+
+  # ── Security ──────────────────────────────────────────────────────
+  RATE_LIMIT_PER_MINUTE: "60"
+  RATE_LIMIT_HEAVY_PER_MINUTE: "10"
+
+  # ── Audit ─────────────────────────────────────────────────────────
+  ENABLE_AUDIT_LOG: "true"
+  AUDIT_DB_PATH: "/app/data/audit.db"
+
+  # ── API ───────────────────────────────────────────────────────────
+  API_HOST: "0.0.0.0"
+  API_PORT: "8000"
+  MAX_FILE_SIZE_MB: "50"

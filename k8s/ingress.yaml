@@ -1,0 +1,51 @@
+# NGINX Ingress — routes external traffic to API and UI.
+# Prerequisites: nginx ingress controller installed in cluster.
+#   kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/cloud/deploy.yaml
+#
+# INTERVIEW: Why separate paths for API and UI?
+# /api/* → FastAPI (REST + SSE). X-API-Key required.
+# /* → Streamlit UI. No direct auth (UI handles it via session).
+# This lets you put the API behind a stricter WAF rule while keeping
+# the UI accessible to browser clients.
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: enterprise-doc-qa-ingress
+  namespace: default
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"     # LLM calls can take 30s+
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: "55m"        # MAX_FILE_SIZE_MB + overhead
+    nginx.ingress.kubernetes.io/use-regex: "true"
+
+    # Enable SSE (Server-Sent Events) for /query/stream
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+
+    # TLS — cert-manager issues Let's Encrypt certs automatically
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - your-domain.com
+      secretName: enterprise-doc-qa-tls
+  rules:
+    - host: your-domain.com
+      http:
+        paths:
+          - path: /api(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: enterprise-doc-qa-api-svc
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: enterprise-doc-qa-ui-svc
+                port:
+                  number: 8501

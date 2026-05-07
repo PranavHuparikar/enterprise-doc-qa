@@ -1,0 +1,128 @@
+# ============================================================
+# Enterprise Document Q&A Agent — Docker Compose
+# ============================================================
+#
+# Services:
+#   api — FastAPI backend  (port 8000)
+#   ui  — Streamlit frontend (port 8501)
+#
+# Usage:
+#   Start all:         docker compose up
+#   Start + rebuild:   docker compose up --build
+#   API only:          docker compose up api
+#   Background:        docker compose up -d
+#   Stop:              docker compose down
+#   Stop + wipe vols:  docker compose down -v
+#
+# Prerequisites:
+#   1. Copy .env.example → .env and fill in OPENAI_API_KEY,
+#      PINECONE_API_KEY, etc.
+#   2. docker compose up --build  (first run downloads BGE-M3 ~570MB)
+# ============================================================
+
+services:
+
+  # ── FastAPI backend ─────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: enterprise-doc-qa-api:latest
+    container_name: enterprise-doc-qa-api
+
+    # Load every variable from .env into the container environment.
+    # .env is NOT baked into the image (it's in .dockerignore) —
+    # it is injected at runtime only, keeping secrets out of image layers.
+    env_file:
+      - .env
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      # Named volumes for persistent data.
+      # Without these, uploaded files and ChromaDB data are lost on
+      # every `docker compose down`. Named volumes survive restarts
+      # and are managed by Docker (not tied to a host path).
+      - uploads_data:/app/uploads
+      - chroma_data:/app/chroma_db
+
+    # Use the HEALTHCHECK defined in the Dockerfile.
+    # Compose uses this to gate the `ui` service's `depends_on` check.
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s    # BGE-M3 takes time on first cold start
+
+    restart: unless-stopped
+
+    # Resource limits — prevents the embedding model from consuming all RAM
+    # on a shared host. Adjust based on your machine.
+    # BGE-M3 needs ~600MB RAM; allow headroom for ChromaDB + FastAPI.
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 512m
+
+  # ── Streamlit frontend ──────────────────────────────────────────────────────
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    image: enterprise-doc-qa-ui:latest
+    container_name: enterprise-doc-qa-ui
+
+    env_file:
+      - .env
+
+    environment:
+      # Override API_URL so the UI container reaches the api container
+      # by its service name (Docker's internal DNS), not localhost.
+      # Inside the Docker network, "api" resolves to the api container's IP.
+      API_URL: http://api:8000
+
+    ports:
+      - "8501:8501"
+
+    # Wait until the API is healthy before starting the UI.
+    # Without this, the UI starts and immediately shows "API Offline"
+    # while the API is still warming up (downloading BGE-M3).
+    depends_on:
+      api:
+        condition: service_healthy
+
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+        reservations:
+          memory: 128m
+
+
+# ── Named volumes ─────────────────────────────────────────────────────────────
+# Declared here so Docker manages their lifecycle.
+# Inspect: docker volume inspect enterprise-doc-qa-agent_uploads_data
+# Remove:  docker compose down -v  (WARNING: deletes all ingested data)
+
+volumes:
+  uploads_data:
+    driver: local
+  chroma_data:
+    driver: local
+
+
+# ── Network ───────────────────────────────────────────────────────────────────
+# Compose creates a default bridge network automatically.
+# Services on the same network reach each other by service name.
+# The "api" hostname is resolvable from the "ui" container because
+# they share this network.
+networks:
+  default:
+    name: enterprise-doc-qa-network

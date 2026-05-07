@@ -1,0 +1,181 @@
+---
+# ── API Deployment ────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: enterprise-doc-qa-api
+  namespace: default
+  labels:
+    app: enterprise-doc-qa
+    component: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: enterprise-doc-qa
+      component: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0      # Zero-downtime: new pod must be ready before old is killed
+  template:
+    metadata:
+      labels:
+        app: enterprise-doc-qa
+        component: api
+    spec:
+      # INTERVIEW: Why terminationGracePeriodSeconds = 30?
+      # In-flight LLM requests can take up to 20s. A 30s grace period lets
+      # the pod finish current requests before dying during rolling updates.
+      terminationGracePeriodSeconds: 30
+
+      containers:
+        - name: api
+          image: enterprise-doc-qa-api:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+
+          # INTERVIEW: Resource limits explained.
+          # requests: K8s scheduler uses this to place pods on nodes.
+          # limits: hard cap — container is OOMKilled if it exceeds memory.
+          # BGE-M3 model takes ~600MB RAM. We set 1.5Gi to leave headroom.
+          resources:
+            requests:
+              cpu: "500m"        # 0.5 vCPU — enough for 1 req/s with BGE-M3
+              memory: "1.5Gi"
+            limits:
+              cpu: "2000m"       # Burst up to 2 vCPU during spikes
+              memory: "3Gi"      # 3Gi: model (600MB) + app (200MB) + 2x peak headroom
+
+          envFrom:
+            - configMapRef:
+                name: enterprise-doc-qa-config
+            - secretRef:
+                name: enterprise-doc-qa-secrets
+
+          env:
+            - name: UPLOAD_DIR
+              value: "/app/uploads"
+            - name: CHROMA_PERSIST_DIR
+              value: "/app/chroma_db"
+
+          volumeMounts:
+            - name: uploads
+              mountPath: /app/uploads
+            - name: data
+              mountPath: /app/data      # audit.db + sources_registry.json
+
+          # INTERVIEW: Probes explained.
+          # startupProbe: gives the app 90s to start (BGE-M3 download + load).
+          #   Without this, livenessProbe fires too early and restart-loops.
+          # livenessProbe: if this fails 3x, pod is restarted.
+          # readinessProbe: pod removed from load balancer until this passes.
+          #   /health now returns 'degraded' if embedding model not ready —
+          #   so traffic only reaches pods where the model is loaded.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            failureThreshold: 18     # 18 × 5s = 90s maximum startup
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 3
+            timeoutSeconds: 5
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 2
+            timeoutSeconds: 3
+
+      volumes:
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: enterprise-doc-qa-uploads
+        - name: data
+          persistentVolumeClaim:
+            claimName: enterprise-doc-qa-data
+
+---
+# ── UI Deployment ─────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: enterprise-doc-qa-ui
+  namespace: default
+  labels:
+    app: enterprise-doc-qa
+    component: ui
+spec:
+  replicas: 1    # Streamlit is stateful (session state) — single replica for now
+  selector:
+    matchLabels:
+      app: enterprise-doc-qa
+      component: ui
+  template:
+    metadata:
+      labels:
+        app: enterprise-doc-qa
+        component: ui
+    spec:
+      containers:
+        - name: ui
+          image: enterprise-doc-qa-ui:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8501
+              name: http
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          env:
+            - name: API_URL
+              value: "http://enterprise-doc-qa-api-svc:8000"  # internal DNS
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: enterprise-doc-qa-secrets
+                  key: API_KEY
+
+---
+# ── Persistent Volume Claims ──────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: enterprise-doc-qa-uploads
+  namespace: default
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gp3    # gp3 is 20% cheaper than gp2 with 3000 IOPS baseline regardless of volume size.
+  resources:
+    requests:
+      storage: 20Gi    # Uploaded documents
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: enterprise-doc-qa-data
+  namespace: default
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gp3    # Requires EBS CSI driver (default on EKS 1.23+).
+  resources:
+    requests:
+      storage: 5Gi     # audit.db + sources_registry.json

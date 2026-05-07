@@ -1,0 +1,55 @@
+# INTERVIEW TALKING POINT:
+# "The HPA scales the API between 2 and 10 replicas based on CPU.
+# The BGE-M3 embedding model is the CPU bottleneck — it takes ~500ms
+# to embed one query on CPU. At 60% CPU the pod is near saturation,
+# so we scale out before users notice latency degradation.
+#
+# Why 2 replicas minimum?
+# Single replica = single point of failure. A crash causes ~30s downtime
+# (K8s restart + BGE-M3 reload). Two replicas means zero downtime on
+# a single pod failure.
+#
+# Scale-in stabilisation (300s):
+# Prevents thrashing — if load drops briefly the HPA won't immediately
+# scale down and then back up 2 minutes later when the next spike hits."
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: enterprise-doc-qa-api-hpa
+  namespace: default
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: enterprise-doc-qa-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60    # Scale out at 60% CPU
+
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75    # Scale out at 75% memory
+
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300    # Wait 5 min before scaling down
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60    # Remove at most 1 pod per minute
+    scaleUp:
+      stabilizationWindowSeconds: 0      # Scale up immediately
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60    # Add at most 2 pods per minute

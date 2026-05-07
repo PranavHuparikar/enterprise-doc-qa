@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-ChildItem -Path \"d:\\\\enterprise-doc-qa-agent-complete\\\\enterprise-doc-qa-agent\" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match \"^\\(infra|k8s|deploy|kubernetes|helm\\)$\" })",
+      "PowerShell(Get-ChildItem -Path \"d:\\\\enterprise-doc-qa-agent-complete\\\\enterprise-doc-qa-agent\" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match \"\\(Dockerfile|docker-compose|\\\\.dockerfile\\)\" } | Select-Object -ExpandProperty FullName)"
+    ]
+  }
+}
