@@ -36,6 +36,12 @@ services:
     env_file:
       - .env
 
+    environment:
+      # Force CPU — Docker containers don't have GPU access by default.
+      # The .env may have EMBEDDING_DEVICE=cuda (for local venv with CUDA),
+      # but inside the container we install CPU-only torch.
+      EMBEDDING_DEVICE: cpu
+
     ports:
       - "8000:8000"
 
@@ -55,7 +61,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 60s    # BGE-M3 takes time on first cold start
+      start_period: 180s   # BGE-M3 downloads ~570MB on first cold start in container
 
     restart: unless-stopped
 

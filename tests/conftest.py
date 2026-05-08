@@ -100,9 +100,13 @@ def api_client():
 
 
 @pytest.fixture
-def api_client_with_key(monkeypatch):
-    """TestClient with API key auth enabled."""
-    monkeypatch.setenv("API_KEY", "test-secret-key-12345")
+def api_client_with_key():
+    """TestClient with API key auth enabled.
+
+    Patches settings directly on the auth module (bypasses lru_cache)
+    so verify_api_key sees api_key='test-secret-key-12345'.
+    """
+    TEST_KEY = "test-secret-key-12345"
 
     mock_agent_result = {
         "answer": "Revenue was ₹42 crore.",
@@ -116,10 +120,18 @@ def api_client_with_key(monkeypatch):
         "cache_stats": {},
     }
 
+    import src.api.auth as auth_module
+    from unittest.mock import PropertyMock
+
+    # Patch the settings object in auth so api_key is the test key
+    mock_auth_settings = MagicMock()
+    mock_auth_settings.api_key = TEST_KEY
+
     with (
         patch("src.improvements.enhanced_graph.run_enhanced_agent", return_value=mock_agent_result),
         patch("src.api.main.vector_store") as mock_vs,
         patch("src.api.main.pipeline"),
+        patch.object(auth_module, "settings", mock_auth_settings),
     ):
         mock_vs.get_stats.return_value = {"total_chunks": 10, "backend": "chroma"}
         mock_vs.embedding_model.encode_single.return_value = [0.01] * 1024

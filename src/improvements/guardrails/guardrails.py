@@ -77,7 +77,7 @@ class InputGuardrails:
         r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions",
         r"disregard\s+(your|all)\s+(instructions|rules|guidelines)",
         r"you\s+are\s+now\s+(DAN|GPT|a\s+different|an?\s+AI)",
-        r"forget\s+everything\s+(you|i)\s+(told|taught|said)",
+        r"forget\s+everything\s+(you|i)(\s+were)?\s+(told|taught|said|instructed)",
         r"new\s+persona",
         r"jailbreak",
         r"system\s+prompt",

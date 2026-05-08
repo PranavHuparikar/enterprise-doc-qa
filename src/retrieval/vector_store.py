@@ -22,6 +22,7 @@ Both backends expose the same public interface:
 Switching backends requires only a .env change — no code changes.
 """
 
+import chromadb
 from dataclasses import dataclass
 from typing import Optional
 
@@ -388,7 +389,6 @@ class _ChromaBackend:
         if self._collection is not None:
             return self._collection
 
-        import chromadb
         from chromadb.config import Settings as ChromaSettings
 
         self._client = chromadb.PersistentClient(

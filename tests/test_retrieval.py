@@ -14,10 +14,30 @@ Key patterns:
 """
 
 import pytest
+import src.retrieval.vector_store as _vs_module
 from unittest.mock import MagicMock, patch
 
 from src.ingestion.chunker import DocumentChunk
 from src.retrieval.vector_store import VectorStore, RetrievedChunk
+
+
+# ── Force ChromaDB backend for all VectorStore unit tests ─────────────────────
+# The .env may have VECTOR_STORE_TYPE=pinecone, but unit tests must not make
+# real cloud connections. We patch the module-level settings object so that
+# _init_backend() picks _ChromaBackend, whose PersistentClient is then mocked
+# in each individual test.
+
+@pytest.fixture(autouse=True)
+def _force_chroma_backend(monkeypatch):
+    real = _vs_module.settings
+    mock_settings = MagicMock()
+    mock_settings.vector_store_type = "chroma"
+    mock_settings.chroma_collection_name = real.chroma_collection_name
+    mock_settings.chroma_persist_dir = real.chroma_persist_dir
+    mock_settings.retrieval_score_threshold = real.retrieval_score_threshold
+    mock_settings.retrieval_top_k = real.retrieval_top_k
+    mock_settings.embedding_model = real.embedding_model
+    monkeypatch.setattr(_vs_module, "settings", mock_settings)
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────

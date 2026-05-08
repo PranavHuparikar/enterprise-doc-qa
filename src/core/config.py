@@ -27,6 +27,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import (
     BaseSettings,
     DotEnvSettingsSource,
+    EnvSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
@@ -66,6 +67,29 @@ class _CSVAwareDotEnvSource(DotEnvSettingsSource):
             return super().decode_complex_value(field_name, field_info, value)
 
         # Slow path: try JSON first; on failure treat as comma-separated list
+        try:
+            return super().decode_complex_value(field_name, field_info, value)
+        except Exception:
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+
+
+class _CSVAwareEnvSource(EnvSettingsSource):
+    """Same CSV-splitting logic for raw environment variables.
+
+    Needed in Docker / CI where values arrive via environment variables
+    (not from a .env file) — e.g. when docker compose passes .env as env vars
+    to the container. Without this, SUPPORTED_LANGUAGES=en,hi,ta fails because
+    EnvSettingsSource calls json.loads() and the bare CSV string is not JSON.
+    """
+
+    def decode_complex_value(
+        self, field_name: str, field_info: Any, value: Any
+    ) -> Any:
+        if not isinstance(value, str):
+            return super().decode_complex_value(field_name, field_info, value)
+        stripped = value.strip()
+        if stripped.startswith(("[", "{")):
+            return super().decode_complex_value(field_name, field_info, value)
         try:
             return super().decode_complex_value(field_name, field_info, value)
         except Exception:
@@ -264,7 +288,7 @@ class Settings(BaseSettings):
         secret_source = next(iter(kwargs.values()), None)
         sources: tuple = (
             init_settings,
-            env_settings,
+            _CSVAwareEnvSource(settings_cls),
             _CSVAwareDotEnvSource(settings_cls),
         )
         if secret_source is not None:

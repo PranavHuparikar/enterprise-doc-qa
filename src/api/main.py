@@ -488,7 +488,7 @@ async def ingest_document(request: Request, file: UploadFile = File(...)):
           dependencies=[Depends(verify_api_key)])
 @limiter.limit(f"{settings.rate_limit_heavy_per_minute}/minute")
 async def ingest_document_async(
-    http_request: Request,
+    request: Request,
     file: UploadFile = File(...),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
@@ -574,18 +574,18 @@ def _run_ingestion_background(job_id: str, file_path: Path) -> None:
 @app.post("/query", response_model=QueryResponse, tags=["Query"],
           dependencies=[Depends(verify_api_key)])
 @limiter.limit(f"{settings.rate_limit_per_minute}/minute")
-async def query_documents(http_request: Request, request: QueryRequest):
-    if not request.query.strip():
+async def query_documents(request: Request, body: QueryRequest):
+    if not body.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
 
     start = time.time()
-    logger.info(f"Query: '{request.query[:80]}'")
+    logger.info(f"Query: '{body.query[:80]}'")
 
-    pipeline_opts = request.pipeline.model_dump()
+    pipeline_opts = body.pipeline.model_dump()
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
-        lambda: run_enhanced_agent(request.query, pipeline_options=pipeline_opts),
+        lambda: run_enhanced_agent(body.query, pipeline_options=pipeline_opts),
     )
     elapsed_ms = (time.time() - start) * 1000
     logger.info(
@@ -596,9 +596,9 @@ async def query_documents(http_request: Request, request: QueryRequest):
 
     # Audit log — non-blocking, never fails the request
     get_audit_logger().log(AuditRecord(
-        query=request.query,
+        query=body.query,
         latency_ms=elapsed_ms,
-        api_key=http_request.headers.get("X-API-Key"),
+        api_key=request.headers.get("X-API-Key"),
         faithfulness_score=result.get("faithfulness_score", -1.0),
         cache_hit=result.get("cache_hit", False),
         retrieval_chunks=len(result.get("chunk_scores", [])),
@@ -610,7 +610,7 @@ async def query_documents(http_request: Request, request: QueryRequest):
         answer=result["answer"],
         sources=result["sources"],
         iterations=result["iterations"],
-        query=request.query,
+        query=body.query,
         processing_time_ms=round(elapsed_ms, 1),
         cache_hit=result.get("cache_hit", False),
         cache_age_minutes=result.get("cache_age_minutes"),
@@ -698,7 +698,7 @@ async def audit_recent(
           dependencies=[Depends(verify_api_key)])
 @limiter.limit(f"{settings.rate_limit_heavy_per_minute}/minute")
 async def generate_eval_dataset(
-    http_request: Request,
+    request: Request,
     max_questions: int = Query(10, ge=1, le=50, description="Max Q&A pairs to generate"),
     max_chunks: int = Query(5, ge=1, le=20, description="Max document chunks to sample"),
 ):
@@ -767,7 +767,7 @@ async def generate_eval_dataset(
           dependencies=[Depends(verify_api_key)])
 @limiter.limit(f"{settings.rate_limit_heavy_per_minute}/minute")
 async def run_evaluation(
-    http_request: Request,
+    request: Request,
     max_questions: int = Query(5, ge=1, le=20, description="Number of Q&A pairs to evaluate"),
 ):
     """
@@ -786,7 +786,7 @@ async def run_evaluation(
 
         # Generate dataset first
         gen_resp = await generate_eval_dataset(
-            max_questions=max_questions, max_chunks=max_questions
+            request=request, max_questions=max_questions, max_chunks=max_questions
         )
         dataset_raw = gen_resp.get("dataset", []) if isinstance(gen_resp, dict) else []
 
@@ -860,24 +860,24 @@ async def run_evaluation(
 @app.post("/report", response_model=ReportResponse, tags=["Report"],
           dependencies=[Depends(verify_api_key)])
 @limiter.limit(f"{settings.rate_limit_heavy_per_minute}/minute")
-async def generate_report(http_request: Request, request: ReportRequest):
+async def generate_report(request: Request, body: ReportRequest):
     """
     Generate a structured report from ingested document(s).
     Uses the full document (all chunks) unlike /query which uses top-k.
     """
     start = time.time()
 
-    if request.source:
+    if body.source:
         available = _load_registry() or vector_store.list_sources()
-        if request.source not in available:
+        if body.source not in available:
             raise HTTPException(
                 status_code=404,
-                detail=f"Source '{request.source}' not found. Available: {available}",
+                detail=f"Source '{body.source}' not found. Available: {available}",
             )
 
     loop = asyncio.get_event_loop()
     chunks = await loop.run_in_executor(
-        None, lambda: _fetch_all_chunk_texts(request.source)
+        None, lambda: _fetch_all_chunk_texts(body.source)
     )
 
     if not chunks:
@@ -887,7 +887,7 @@ async def generate_report(http_request: Request, request: ReportRequest):
         )
 
     logger.info(
-        f"Report [{request.report_type}] — source='{request.source or 'all'}' "
+        f"Report [{body.report_type}] — source='{body.source or 'all'}' "
         f"— {len(chunks)} chunks"
     )
 
@@ -896,17 +896,17 @@ async def generate_report(http_request: Request, request: ReportRequest):
 
     report_text = await loop.run_in_executor(
         None,
-        lambda: _call_llm_for_report(context, request.report_type),
+        lambda: _call_llm_for_report(context, body.report_type),
     )
 
     sections_found = _extract_sections(report_text)
-    source_label = request.source or "All documents"
+    source_label = body.source or "All documents"
     elapsed_ms = (time.time() - start) * 1000
 
     return ReportResponse(
         report=report_text,
         source=source_label,
-        report_type=request.report_type,
+        report_type=body.report_type,
         sections_found=sections_found,
         language_detected=language_detected,
         chunks_used=len(chunks),

@@ -36,3 +36,10 @@ coverage.xml
 # OS
 .DS_Store
 Thumbs.db
+
+# Terraform — never commit state or tfvars (contains secrets)
+infra/terraform/terraform.tfvars
+infra/terraform/.terraform/
+infra/terraform/terraform.tfstate
+infra/terraform/terraform.tfstate.backup
+infra/terraform/.terraform.lock.hcl

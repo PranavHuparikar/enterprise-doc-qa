@@ -152,7 +152,7 @@ def node_generate_answer(state: AgentState) -> dict:
         if hasattr(msg, "content") and isinstance(msg.content, str):
             # Parse source citations from tool output format
             import re
-            found = re.findall(r"\[Source \d+: ([^\|]+)\s*\|", msg.content)
+            found = [s.strip() for s in re.findall(r"\[Source \d+: ([^\|]+)\|", msg.content)]
             sources.extend(found)
 
     unique_sources = list(dict.fromkeys(sources))  # Deduplicate, preserve order
