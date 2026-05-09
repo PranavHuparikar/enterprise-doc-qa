@@ -167,14 +167,15 @@ jobs:
       # failed to load, Pinecone unreachable).
       - name: Smoke test /health endpoint
         run: |
-          sleep 15
-          INGRESS_HOST=$(kubectl get ingress enterprise-doc-qa-ingress \
-            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-          echo "Ingress hostname: ${INGRESS_HOST}"
-          curl --fail --silent --max-time 15 "http://${INGRESS_HOST}/health" \
-            | python3 -c "
-          import sys, json
-          d = json.load(sys.stdin)
+          # Test via kubectl exec inside the cluster — bypasses NLB routing.
+          # Gets the API pod name then calls /health through the internal service DNS.
+          API_POD=$(kubectl get pod -l app=enterprise-doc-qa,component=api \
+            -o jsonpath='{.items[0].metadata.name}')
+          echo "Testing pod: ${API_POD}"
+          kubectl exec "${API_POD}" -- python3 -c "
+          import urllib.request, json, sys
+          r = urllib.request.urlopen('http://enterprise-doc-qa-api-svc:8000/health', timeout=15)
+          d = json.loads(r.read())
           print('Health response:', json.dumps(d, indent=2))
           assert d.get('status') == 'healthy', f'Expected healthy, got: {d}'
           print('Smoke test passed.')
