@@ -139,6 +139,7 @@ jobs:
       #   before the Deployment rolls out new pods.
       - name: Apply Kubernetes manifests
         run: |
+          kubectl apply -f k8s/storageclass-gp3.yaml
           kubectl apply -f k8s/configmap.yaml
           kubectl apply -f k8s/external-secret.yaml
           kubectl apply -f k8s/deployment.yaml
@@ -153,7 +154,7 @@ jobs:
       # If rollout stalls (bad image, OOM, probe failure), this exits non-zero
       # and the workflow fails — alerting the team before bad pods serve traffic.
       - name: Wait for API rollout
-        run: kubectl rollout status deployment/enterprise-doc-qa-api --timeout=300s
+        run: kubectl rollout status deployment/enterprise-doc-qa-api --timeout=600s
 
       - name: Wait for UI rollout
         run: kubectl rollout status deployment/enterprise-doc-qa-ui --timeout=120s

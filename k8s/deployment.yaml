@@ -34,7 +34,7 @@ spec:
 
       containers:
         - name: api
-          image: 902918463404.dkr.ecr.us-east-1.amazonaws.com/enterprise-doc-qa-api:latest
+          image: enterprise-doc-qa-api:latest
           imagePullPolicy: Always
           ports:
             - containerPort: 8000
@@ -134,7 +134,7 @@ spec:
     spec:
       containers:
         - name: ui
-          image: 902918463404.dkr.ecr.us-east-1.amazonaws.com/enterprise-doc-qa-ui:latest
+          image: enterprise-doc-qa-ui:latest
           imagePullPolicy: Always
           ports:
             - containerPort: 8501
