@@ -78,7 +78,7 @@ COPY . .
 # ── Runtime directories ───────────────────────────────────────────────────────
 # Create directories the app expects. These are empty at build time;
 # actual data arrives via volume mounts or uploads at runtime.
-RUN mkdir -p /app/uploads /app/chroma_db
+RUN mkdir -p /app/uploads /app/chroma_db /app/data
 
 # ── Non-root user ─────────────────────────────────────────────────────────────
 # Running as root inside a container is a security risk — if the process is

@@ -9,7 +9,7 @@ metadata:
     app: enterprise-doc-qa
     component: api
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: enterprise-doc-qa
@@ -29,10 +29,12 @@ spec:
       # In-flight LLM requests can take up to 20s. A 30s grace period lets
       # the pod finish current requests before dying during rolling updates.
       terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 1000    # appuser GID — makes EBS mounts writable by the container user
 
       containers:
         - name: api
-          image: enterprise-doc-qa-api:latest
+          image: 902918463404.dkr.ecr.us-east-1.amazonaws.com/enterprise-doc-qa-api:latest
           imagePullPolicy: Always
           ports:
             - containerPort: 8000
@@ -132,7 +134,7 @@ spec:
     spec:
       containers:
         - name: ui
-          image: enterprise-doc-qa-ui:latest
+          image: 902918463404.dkr.ecr.us-east-1.amazonaws.com/enterprise-doc-qa-ui:latest
           imagePullPolicy: Always
           ports:
             - containerPort: 8501
