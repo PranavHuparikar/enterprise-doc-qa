@@ -114,6 +114,51 @@ class IngestionPipeline:
                 error=f"Unexpected error: {str(e)}"
             )
 
+    def ingest_raw_text(
+        self,
+        text: str,
+        source_name: str,
+        metadata: dict | None = None,
+    ) -> IngestionResult:
+        """
+        Ingest pre-fetched text (e.g. from URL loader) skipping the load stage.
+        Starts at chunk → embed → store.
+        """
+        logger.info(f"Starting raw-text ingestion: {source_name}")
+        try:
+            doc = RawDocument(
+                content=text,
+                file_name=source_name,
+                file_path=source_name,
+                file_type="url",
+                page_count=1,
+                metadata=metadata or {},
+            )
+
+            logger.info(f"[1/2] Chunking: {source_name}")
+            chunks: list[DocumentChunk] = self.chunker.chunk(doc)
+
+            if not chunks:
+                return IngestionResult(
+                    file_name=source_name,
+                    success=False,
+                    chunks_stored=0,
+                    error="No meaningful chunks extracted",
+                )
+
+            logger.info(f"[2/2] Embedding and storing {len(chunks)} chunks")
+            stored = self.vector_store.add_chunks(chunks)
+
+            logger.info(f"Raw-text ingestion complete: {source_name} → {stored} chunks stored")
+            return IngestionResult(file_name=source_name, success=True, chunks_stored=stored)
+
+        except Exception as e:
+            logger.exception(f"Unexpected error during raw-text ingestion of {source_name}")
+            return IngestionResult(
+                file_name=source_name, success=False, chunks_stored=0,
+                error=f"Unexpected error: {e}",
+            )
+
     def ingest_many(self, file_paths: list[str | Path]) -> list[IngestionResult]:
         """Ingest multiple files, returning all results."""
         results = [self.ingest_file(fp) for fp in file_paths]

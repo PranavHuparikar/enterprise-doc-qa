@@ -1,0 +1,161 @@
+groups:
+  - name: enterprise_doc_qa
+    interval: 30s
+    rules:
+
+      # ── Latency ────────────────────────────────────────────────────────────
+
+      - alert: HighQueryLatencyP95
+        expr: >
+          histogram_quantile(0.95,
+            sum(rate(docqa_query_duration_seconds_bucket[5m])) by (le)
+          ) > 15
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "p95 query latency is above 15 seconds"
+          description: >
+            p95 query latency = {{ $value | humanizeDuration }}.
+            Threshold: 15s. Check LLM provider latency and CRAG/compression overhead.
+
+      - alert: CriticalQueryLatencyP95
+        expr: >
+          histogram_quantile(0.95,
+            sum(rate(docqa_query_duration_seconds_bucket[5m])) by (le)
+          ) > 30
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "p95 query latency is above 30 seconds — SLA breach"
+          description: >
+            p95 query latency = {{ $value | humanizeDuration }}.
+            Immediate investigation required. Scale replicas or reduce agent iterations.
+
+      # ── Error rate ─────────────────────────────────────────────────────────
+
+      - alert: HighQueryErrorRate
+        expr: >
+          sum(rate(docqa_query_errors_total[5m])) /
+          sum(rate(docqa_query_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Query error rate is above 5%"
+          description: >
+            Error rate = {{ $value | humanizePercentage }}.
+            Check /audit/recent for error details. LLM provider may be down.
+
+      - alert: CriticalQueryErrorRate
+        expr: >
+          sum(rate(docqa_query_errors_total[5m])) /
+          sum(rate(docqa_query_total[5m])) > 0.20
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Query error rate is above 20% — service degraded"
+          description: >
+            Error rate = {{ $value | humanizePercentage }}.
+            Service is severely degraded. Check LLM provider and vector store health.
+
+      # ── Faithfulness quality ────────────────────────────────────────────────
+
+      - alert: LowFaithfulnessScore
+        expr: >
+          histogram_quantile(0.50,
+            sum(rate(docqa_faithfulness_score_bucket[30m])) by (le)
+          ) < 0.5
+        for: 10m
+        labels:
+          severity: warning
+          team: ai-quality
+        annotations:
+          summary: "Median faithfulness score dropped below 0.5"
+          description: >
+            Median faithfulness = {{ $value }}.
+            Answers may be poorly grounded in retrieved context.
+            Check if retrieval quality degraded (re-ingestion needed?) or prompt changed.
+
+      - alert: CriticalLowFaithfulnessScore
+        expr: >
+          histogram_quantile(0.50,
+            sum(rate(docqa_faithfulness_score_bucket[30m])) by (le)
+          ) < 0.3
+        for: 5m
+        labels:
+          severity: critical
+          team: ai-quality
+        annotations:
+          summary: "Median faithfulness score below 0.3 — answers likely hallucinated"
+          description: >
+            Median faithfulness = {{ $value }}.
+            System is generating answers not grounded in documents.
+            Revert recent prompt changes or LLM model updates.
+
+      # ── Cache health ────────────────────────────────────────────────────────
+
+      - alert: LowCacheHitRate
+        expr: >
+          sum(rate(docqa_cache_hits_total[10m])) /
+          (sum(rate(docqa_cache_hits_total[10m])) + sum(rate(docqa_cache_misses_total[10m])))
+          < 0.15
+        for: 15m
+        labels:
+          severity: info
+          team: platform
+        annotations:
+          summary: "Cache hit rate is below 15%"
+          description: >
+            Cache hit rate = {{ $value | humanizePercentage }}.
+            This may indicate high query diversity (normal) or cache was recently cleared.
+            No action required unless latency is also elevated.
+
+      # ── Ingestion health ────────────────────────────────────────────────────
+
+      - alert: IngestionErrors
+        expr: >
+          sum(rate(docqa_ingest_documents_total{status="error"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Document ingestion failures detected"
+          description: >
+            {{ $value }} ingestion failures per second.
+            Check upload directory permissions, PDF validity, and disk space.
+
+      # ── Vector store ────────────────────────────────────────────────────────
+
+      - alert: VectorStoreEmpty
+        expr: docqa_vector_store_chunks_total == 0
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Vector store is empty — no documents ingested"
+          description: >
+            The vector store contains 0 chunks.
+            All queries will return no results. Ingest documents immediately.
+
+      # ── Instance health ─────────────────────────────────────────────────────
+
+      - alert: APIDown
+        expr: up{job="docqa_api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Enterprise Doc QA API is down"
+          description: >
+            Prometheus cannot scrape the API at {{ $labels.instance }}.
+            The instance may have crashed. Check pod logs and restart if needed.

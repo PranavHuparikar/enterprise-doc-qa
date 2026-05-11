@@ -25,6 +25,7 @@ where each improvement was validated against the eval dataset:
 5. Security → input guardrails (prompt injection, PII)"
 """
 
+import uuid
 from functools import lru_cache
 from typing import Optional
 
@@ -34,7 +35,7 @@ from langgraph.prebuilt import ToolNode
 
 from src.agents.state import AgentState
 from src.agents.tools import AGENT_TOOLS
-from src.agents.graph import route_after_model, node_generate_answer, _get_llm
+from src.agents.graph import route_after_model, node_generate_answer, _get_llm, _classify_query_type
 from src.improvements.query_optimization.query_optimizer import (
     adaptive_retrieve,
     hyde_retrieve,
@@ -48,6 +49,7 @@ from src.retrieval.vector_store import VectorStore, RetrievedChunk
 from src.core.config import get_settings
 from src.core.logger import get_logger
 from src.core.retry import openai_retry
+from src.core.tracing import get_callbacks
 
 logger = get_logger(__name__)
 settings = get_settings()
@@ -56,11 +58,31 @@ settings = get_settings()
 _vector_store = VectorStore()
 _cross_encoder = CrossEncoderReranker(top_n=settings.retrieval_top_k)
 _guardrails = PipelineGuardrails()
-_cache = SemanticCache(
-    similarity_threshold=settings.cache_similarity_threshold,
-    max_entries=settings.cache_max_entries,
-    ttl_seconds=settings.cache_ttl_seconds,
-)
+
+
+def _build_cache():
+    """Return RedisSemanticCache when USE_REDIS_CACHE=true, else SQLite-backed SemanticCache."""
+    if settings.use_redis_cache:
+        try:
+            from src.improvements.caching.redis_cache import RedisSemanticCache
+            logger.info("Semantic cache backend: Redis (%s)", settings.redis_url)
+            return RedisSemanticCache(
+                redis_url=settings.redis_url,
+                similarity_threshold=settings.cache_similarity_threshold,
+                ttl_seconds=settings.cache_ttl_seconds,
+                max_entries=settings.cache_max_entries,
+            )
+        except Exception as e:
+            logger.warning("Redis cache init failed, falling back to in-memory: %s", e)
+    logger.info("Semantic cache backend: in-memory SQLite")
+    return SemanticCache(
+        similarity_threshold=settings.cache_similarity_threshold,
+        max_entries=settings.cache_max_entries,
+        ttl_seconds=settings.cache_ttl_seconds,
+    )
+
+
+_cache = _build_cache()
 
 ENHANCED_SYSTEM_PROMPT = """You are an expert Enterprise Document Q&A Assistant.
 
@@ -114,7 +136,8 @@ def node_llm_call(state: AgentState) -> dict:
         ))
 
     messages.extend(list(state["messages"]))
-    response = llm_with_tools.invoke(messages)
+    callbacks = get_callbacks(session_id=state.get("session_id"))
+    response = llm_with_tools.invoke(messages, config={"callbacks": callbacks})
 
     return {
         "messages": [response],
@@ -253,7 +276,11 @@ def _score_faithfulness(answer: str, chunks_for_state: list[dict]) -> float:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict:
+def run_enhanced_agent(
+    query: str,
+    pipeline_options: dict | None = None,
+    session_id: str | None = None,
+) -> dict:
     """
     Full enhanced pipeline with all improvements.
 
@@ -269,6 +296,7 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
       answer, sources, iterations, error, cache_hit, warnings,
       chunk_scores, faithfulness_score, cache_stats
     """
+    session_id = session_id or str(uuid.uuid4())
     opts = pipeline_options or {}
 
     use_reranking  = opts.get("enable_reranking",   settings.enable_reranking)
@@ -300,6 +328,8 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
                 "chunk_scores": [],
                 "faithfulness_score": -1.0,
                 "cache_stats": _cache.get_stats(),
+                "session_id": session_id,
+                "query_type": "",
             }
 
     # ── 2. Cache lookup ───────────────────────────────────────────
@@ -318,6 +348,8 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
                 "chunk_scores": [],
                 "faithfulness_score": -1.0,
                 "cache_stats": _cache.get_stats(),
+                "session_id": session_id,
+                "query_type": "",
             }
 
     # ── 3. Retrieval ──────────────────────────────────────────────
@@ -326,18 +358,18 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
 
     # ── 4. Reranking ──────────────────────────────────────────────
     chunk_scores: list[dict] = []
-    if use_reranking and retrieved:
+    if use_reranking and len(retrieved) > 3:
         chunks_for_state, chunk_scores = _rerank(
             query, retrieved, reranker_type, settings.retrieval_top_k
         )
     else:
         chunks_for_state = [
-            {"content": c.content, "source": c.source, "score": c.score}
+            {"content": c.content, "source": c.source_name, "score": c.score}
             for c in retrieved[: settings.retrieval_top_k]
         ]
         chunk_scores = [
             {
-                "source": c.source,
+                "source": c.source_name,
                 "bi_score": round(c.score, 3),
                 "cross_score": None,
                 "final_score": round(c.score, 3),
@@ -346,7 +378,45 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
             for c in retrieved[: settings.retrieval_top_k]
         ]
 
-    # ── 5. LLM graph ──────────────────────────────────────────────
+    # ── 5. Contextual compression ─────────────────────────────────
+    if settings.enable_contextual_compression and chunks_for_state:
+        try:
+            from src.improvements.retrieval.contextual_compressor import ContextualCompressor
+            compressor = ContextualCompressor()
+            from src.retrieval.vector_store import RetrievedChunk
+            chunk_objs = [
+                RetrievedChunk(
+                    content=c["content"],
+                    source_name=c.get("source", ""),
+                    chunk_index=c.get("chunk_index", 0),
+                    score=c.get("score", 0.0),
+                    metadata=c.get("metadata", {}),
+                )
+                for c in chunks_for_state
+            ]
+            compressed = compressor.compress(query, chunk_objs)
+            if compressed:
+                chunks_for_state = [
+                    {"content": c.content, "source": c.source_name,
+                     "score": c.score, "metadata": c.metadata}
+                    for c in compressed
+                ]
+                logger.info("[EnhancedAgent] Contextual compression: %d → %d chunks",
+                            len(chunk_objs), len(compressed))
+        except Exception as e:
+            logger.warning("[EnhancedAgent] Contextual compression failed: %s", e)
+
+    # ── 6. LLM graph ──────────────────────────────────────────────
+    query_type = _classify_query_type(query)
+
+    conversation_history: list[tuple[str, str]] = []
+    if settings.enable_conversational_memory:
+        try:
+            from src.improvements.memory.conversation_memory import get_memory
+            conversation_history = get_memory().get_history(session_id)
+        except Exception as e:
+            logger.warning("[EnhancedAgent] Failed to load conversation history: %s", e)
+
     graph = _build_llm_graph()
     initial_state: AgentState = {
         "messages": [HumanMessage(content=query)],
@@ -356,6 +426,9 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
         "answer": "",
         "iterations": 0,
         "error": "",
+        "session_id": session_id,
+        "query_type": query_type,
+        "conversation_history": conversation_history,
     }
 
     try:
@@ -376,6 +449,8 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
             "chunk_scores": chunk_scores,
             "faithfulness_score": -1.0,
             "cache_stats": _cache.get_stats(),
+            "session_id": session_id,
+            "query_type": query_type,
         }
 
     # ── 6. Faithfulness scoring ───────────────────────────────────
@@ -409,6 +484,8 @@ def run_enhanced_agent(query: str, pipeline_options: dict | None = None) -> dict
         "chunk_scores": chunk_scores,
         "faithfulness_score": faithfulness_score,
         "cache_stats": _cache.get_stats(),
+        "session_id": session_id,
+        "query_type": query_type,
     }
 
 

@@ -37,6 +37,8 @@ from pydantic import BaseModel, Field
 from slowapi.errors import RateLimitExceeded
 from slowapi import _rate_limit_exceeded_handler
 
+from fastapi.responses import Response as FastAPIResponse
+
 from src.improvements.enhanced_graph import run_enhanced_agent, get_cache
 from src.ingestion.pipeline import IngestionPipeline
 from src.retrieval.vector_store import VectorStore
@@ -45,6 +47,12 @@ from src.core.config import get_settings
 from src.core.logger import get_logger
 from src.core.audit import get_audit_logger, AuditRecord
 from src.core.circuit_breaker import get_all_statuses as get_breaker_statuses
+from src.core.metrics import (
+    record_query, metrics_response, init_app_info,
+    HTTP_REQUESTS_TOTAL, HTTP_REQUEST_DURATION_SECONDS,
+    INGEST_DOCUMENTS_TOTAL, INGEST_CHUNKS_TOTAL, INGEST_DURATION_SECONDS,
+    VECTOR_STORE_SIZE, CACHE_SIZE,
+)
 from src.api.auth import verify_api_key, limiter
 
 logger = get_logger(__name__)
@@ -88,6 +96,7 @@ _ingest_jobs: dict[str, dict] = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Startup: pre-warming BGE-M3 embedding model…")
+    init_app_info(version=settings.app_version)
     loop = asyncio.get_event_loop()
     try:
         await loop.run_in_executor(
@@ -136,13 +145,24 @@ app.add_middleware(
 
 
 @app.middleware("http")
-async def log_requests(request: Request, call_next):
+async def log_and_record_requests(request: Request, call_next):
     request_id = str(uuid.uuid4())[:8]
     start = time.time()
     logger.info(f"[{request_id}] {request.method} {request.url.path}")
     response = await call_next(request)
-    duration = (time.time() - start) * 1000
-    logger.info(f"[{request_id}] {response.status_code} — {duration:.1f}ms")
+    duration_s = time.time() - start
+    logger.info(f"[{request_id}] {response.status_code} — {duration_s*1000:.1f}ms")
+
+    # Skip /metrics itself to avoid self-referential noise
+    path = request.url.path
+    if path != "/metrics":
+        HTTP_REQUESTS_TOTAL.labels(
+            method=request.method,
+            endpoint=path,
+            status_code=str(response.status_code),
+        ).inc()
+        HTTP_REQUEST_DURATION_SECONDS.labels(endpoint=path).observe(duration_s)
+
     return response
 
 
@@ -179,13 +199,16 @@ class PipelineOptions(BaseModel):
     enable_guardrails: bool = Field(
         default=True, description="Input injection detection + output PII redaction"
     )
+    enable_contextual_compression: bool = Field(
+        default=False, description="LLM-based chunk compression to extract only relevant excerpts"
+    )
 
 
 class QueryRequest(BaseModel):
     query: str = Field(
         ..., min_length=3, max_length=1000,
         description="The question to ask the document Q&A agent",
-        example="What are the key findings in the report?",
+        json_schema_extra={"example": "What are the key findings in the report?"},
     )
     source_filter: Optional[str] = Field(
         None, description="Restrict retrieval to a specific document",
@@ -193,6 +216,13 @@ class QueryRequest(BaseModel):
     pipeline: PipelineOptions = Field(
         default_factory=PipelineOptions,
         description="Per-request pipeline controls",
+    )
+    session_id: Optional[str] = Field(
+        None,
+        description=(
+            "Session identifier for conversational memory. "
+            "Omit to start a new session; reuse across turns for follow-up questions."
+        ),
     )
 
 
@@ -207,6 +237,16 @@ class QueryResponse(BaseModel):
     warnings: list[str] = []
     chunk_scores: list[dict] = []
     faithfulness_score: float = -1.0
+    session_id: str = ""
+    query_type: str = ""
+
+
+class URLIngestRequest(BaseModel):
+    url: str = Field(
+        ...,
+        description="HTTP/HTTPS URL of the web page to ingest",
+        json_schema_extra={"example": "https://example.com/article"},
+    )
 
 
 class IngestResponse(BaseModel):
@@ -232,7 +272,7 @@ class ReportRequest(BaseModel):
     source: Optional[str] = Field(
         None,
         description="Specific document filename. If omitted, all ingested documents are used.",
-        example="annual_report_2024.pdf",
+        json_schema_extra={"example": "annual_report_2024.pdf"},
     )
     report_type: Literal["financial", "summary", "general"] = Field(
         "financial",
@@ -360,6 +400,39 @@ async def health_check():
     )
 
 
+@app.get("/metrics", tags=["System"], include_in_schema=False)
+async def prometheus_metrics():
+    """
+    Prometheus scrape endpoint.
+
+    Exposes all registered metrics in the Prometheus text format.
+    Scrape interval recommended: 15s.
+    Configure in prometheus.yml:
+        - job_name: 'docqa'
+          static_configs:
+            - targets: ['api:8000']
+
+    INTERVIEW: Why exclude from OpenAPI schema (include_in_schema=False)?
+    The /metrics endpoint returns Prometheus text format, not JSON.
+    Including it in Swagger would confuse API consumers — it's an
+    infrastructure endpoint for Prometheus, not a user-facing API.
+    """
+    # Update gauges with current state (point-in-time snapshot)
+    try:
+        stats = vector_store.get_stats()
+        VECTOR_STORE_SIZE.set(stats.get("total_chunks", 0))
+    except Exception:
+        pass
+    try:
+        cache_stats = get_cache().get_stats()
+        CACHE_SIZE.set(cache_stats.get("total_entries", 0))
+    except Exception:
+        pass
+
+    body, content_type = metrics_response()
+    return FastAPIResponse(content=body, media_type=content_type)
+
+
 @app.get("/stats", tags=["System"])
 async def get_stats():
     return vector_store.get_stats()
@@ -379,7 +452,7 @@ async def debug_search(
     raw = vector_store._backend.query(
         query_embedding=query_embedding,
         top_k=top_k,
-        source_filter=None,
+        filter_dict=None,
     )
     results = [
         {
@@ -428,7 +501,7 @@ async def list_sources():
     return {"sources": sources, "count": len(sources)}
 
 
-@app.delete("/sources/{source_name}", tags=["Documents"])
+@app.delete("/sources/{source_name:path}", tags=["Documents"])
 async def delete_source(source_name: str):
     success = pipeline.delete_source(source_name)
     if not success:
@@ -470,11 +543,21 @@ async def ingest_document(request: Request, file: UploadFile = File(...)):
         f.write(content)
     logger.info(f"Saved upload: {save_path} ({size_mb:.2f} MB)")
 
+    ingest_start = time.time()
     result = pipeline.ingest_file(save_path)
+    ingest_elapsed = time.time() - ingest_start
     if result.success:
         _register_source(result.file_name)
         get_cache().invalidate_all()
         logger.info(f"Ingestion done: {result.file_name} → {result.chunks_stored} chunks — cache invalidated")
+
+    INGEST_DOCUMENTS_TOTAL.labels(
+        source_type="file",
+        status="success" if result.success else "error",
+    ).inc()
+    if result.success:
+        INGEST_CHUNKS_TOTAL.inc(result.chunks_stored)
+    INGEST_DURATION_SECONDS.labels(source_type="file").observe(ingest_elapsed)
 
     return IngestResponse(
         file_name=result.file_name,
@@ -496,11 +579,15 @@ async def ingest_document_async(
     Non-blocking ingestion — returns a job_id immediately.
     Poll GET /ingest/status/{job_id} for progress.
 
-    INTERVIEW: Why background tasks?
-    Large PDFs with Vision extraction can take 2-5 minutes per page.
-    Blocking the HTTP connection for that long is bad practice — proxies
-    time out, users think the app crashed. Background tasks let the user
-    continue using the UI while ingestion runs.
+    When CELERY_BROKER_URL or REDIS_URL is configured the task is dispatched
+    to a Celery worker (durable, retryable, visible in Flower).
+    Otherwise falls back to FastAPI BackgroundTasks (in-process, simpler).
+
+    INTERVIEW: Why Celery over BackgroundTasks?
+    BackgroundTasks run in the API process — if the pod restarts the task is
+    lost with no retry. Celery pushes the task to Redis so it survives pod
+    restarts, supports automatic retries, and is observable via Flower.
+    Large PDFs can take minutes; Celery lets the API stay responsive.
     """
     file_ext = Path(file.filename).suffix.lower()
     if file_ext not in settings.allowed_extensions:
@@ -528,21 +615,70 @@ async def ingest_document_async(
         "chunks_stored": 0,
         "error": "",
         "started_at": time.time(),
+        "backend": "celery" if settings.celery_broker_url else "background",
     }
 
-    background_tasks.add_task(_run_ingestion_background, job_id, save_path)
-    logger.info(f"Background ingestion started: job_id={job_id} file={file.filename}")
+    use_celery = bool(settings.celery_broker_url)
+    if use_celery:
+        try:
+            from src.workers.tasks import ingest_document_task
+            task = ingest_document_task.apply_async(
+                kwargs={"file_path": str(save_path), "job_id": job_id},
+                task_id=job_id,
+            )
+            _ingest_jobs[job_id]["celery_task_id"] = task.id
+            logger.info(
+                f"Celery ingestion dispatched: job_id={job_id} "
+                f"task_id={task.id} file={file.filename}"
+            )
+        except Exception as e:
+            logger.warning(f"Celery dispatch failed ({e}), falling back to BackgroundTasks")
+            background_tasks.add_task(_run_ingestion_background, job_id, save_path)
+    else:
+        background_tasks.add_task(_run_ingestion_background, job_id, save_path)
+        logger.info(f"Background ingestion started: job_id={job_id} file={file.filename}")
 
     return {"job_id": job_id, "status": "pending", "file_name": file.filename}
 
 
 @app.get("/ingest/status/{job_id}", tags=["Documents"])
 async def ingest_status(job_id: str):
-    """Poll status of a background ingestion job."""
+    """
+    Poll status of a background ingestion job.
+
+    When the job was dispatched to Celery, also queries Celery for the
+    live task state (PENDING / STARTED / SUCCESS / FAILURE / RETRY).
+    """
     job = _ingest_jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+
     elapsed = round(time.time() - job.get("started_at", time.time()), 1)
+
+    # Enrich with live Celery state if available
+    celery_task_id = job.get("celery_task_id")
+    if celery_task_id and job.get("status") not in ("done", "failed"):
+        try:
+            from celery.result import AsyncResult
+            from src.workers.celery_app import celery_app
+            result = AsyncResult(celery_task_id, app=celery_app)
+            celery_state = result.state  # PENDING/STARTED/SUCCESS/FAILURE/RETRY
+
+            if celery_state == "SUCCESS" and result.result:
+                task_result = result.result
+                job.update({
+                    "status": "done" if task_result.get("success") else "failed",
+                    "chunks_stored": task_result.get("chunks_stored", 0),
+                    "error": task_result.get("error", ""),
+                })
+            elif celery_state == "FAILURE":
+                job.update({"status": "failed", "error": str(result.result)})
+            elif celery_state in ("STARTED", "RETRY"):
+                job["status"] = "running"
+            # PENDING → leave as-is
+        except Exception as e:
+            logger.debug("Celery state fetch failed: %s", e)
+
     return {**job, "elapsed_seconds": elapsed}
 
 
@@ -569,6 +705,116 @@ def _run_ingestion_background(job_id: str, file_path: Path) -> None:
         _ingest_jobs[job_id].update({"status": "failed", "error": str(e)})
 
 
+@app.post("/ingest/url", tags=["Documents"],
+          dependencies=[Depends(verify_api_key)])
+@limiter.limit(f"{settings.rate_limit_heavy_per_minute}/minute")
+async def ingest_url(request: Request, body: URLIngestRequest):
+    """
+    Fetch a web page and ingest it into the document knowledge base.
+
+    The URL is fetched, stripped of HTML noise, converted to Markdown,
+    then run through the standard chunking → embedding → storage pipeline.
+
+    Returns the same IngestResponse as /ingest.
+
+    INTERVIEW: This uses the url_loader module which produces a RawDocument
+    identical in structure to what the PDF loader produces. The ingestion
+    pipeline is completely unaware of the source — it just receives text.
+    """
+    loop = asyncio.get_event_loop()
+
+    try:
+        raw_doc = await loop.run_in_executor(
+            None,
+            lambda: _fetch_url_document(body.url),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"URL fetch failed: {e}")
+
+    result = await loop.run_in_executor(
+        None,
+        lambda: pipeline.ingest_raw_text(
+            text=raw_doc.content,
+            source_name=raw_doc.source_name,
+            metadata=raw_doc.metadata,
+        ),
+    )
+
+    if result.success:
+        _register_source(result.file_name)
+        get_cache().invalidate_all()
+        logger.info(f"URL ingested: {body.url} → {result.chunks_stored} chunks")
+
+    return IngestResponse(
+        file_name=result.file_name,
+        success=result.success,
+        chunks_stored=result.chunks_stored,
+        error=result.error,
+    )
+
+
+def _fetch_url_document(url: str):
+    """Thin wrapper to keep import inside background thread."""
+    from src.ingestion.url_loader import load_url
+    return load_url(url)
+
+
+def _run_online_ragas(query: str, agent_result: dict) -> None:
+    """
+    Run online RAGAS evaluation on a sampled live query.
+
+    Called in a background executor for sample_rate % of queries.
+    Results are appended to the audit log so they appear in /audit/recent.
+
+    Metrics computed:
+    - faithfulness: is the answer grounded in retrieved context?
+    - answer_relevance: does the answer address the question?
+    """
+    try:
+        from src.improvements.evaluation.evaluator import RAGEvaluator, EvalSample
+        evaluator = RAGEvaluator()
+
+        answer = agent_result.get("answer", "")
+        context = " ".join(
+            c.get("content_preview", "") for c in agent_result.get("chunk_scores", [])
+        )
+        if not answer or not context:
+            return
+
+        sample = EvalSample(
+            question=query,
+            ground_truth_answer=answer,
+            ground_truth_context=context,
+        )
+        result = evaluator.evaluate_sample(
+            sample=sample,
+            generated_answer=answer,
+            retrieved_context=context,
+        )
+
+        logger.info(
+            "Online RAGAS | faithfulness=%.3f | relevance=%.3f | query='%s'",
+            result.faithfulness_score,
+            result.answer_relevance_score,
+            query[:60],
+        )
+
+        # Write to audit log for trend monitoring
+        get_audit_logger().log(AuditRecord(
+            query=f"[RAGAS_SAMPLE] {query}",
+            latency_ms=0,
+            faithfulness_score=result.faithfulness_score,
+            cache_hit=False,
+            retrieval_chunks=0,
+            warning_count=0,
+            error="",
+        ))
+    except Exception as e:
+        logger.warning("Online RAGAS evaluation failed: %s", e)
+
+
 # ── Query endpoints ───────────────────────────────────────────────────────────
 
 @app.post("/query", response_model=QueryResponse, tags=["Query"],
@@ -585,7 +831,11 @@ async def query_documents(request: Request, body: QueryRequest):
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(
         None,
-        lambda: run_enhanced_agent(body.query, pipeline_options=pipeline_opts),
+        lambda: run_enhanced_agent(
+            body.query,
+            pipeline_options=pipeline_opts,
+            session_id=body.session_id,
+        ),
     )
     elapsed_ms = (time.time() - start) * 1000
     logger.info(
@@ -593,6 +843,23 @@ async def query_documents(request: Request, body: QueryRequest):
         f"cache_hit={result.get('cache_hit')} | "
         f"faithfulness={result.get('faithfulness_score')}"
     )
+
+    # Prometheus metrics
+    top_score = result.get("chunk_scores", [{}])[0].get("score") if result.get("chunk_scores") else None
+    record_query(
+        query_type=result.get("query_type", "unknown"),
+        cache_hit=result.get("cache_hit", False),
+        duration_seconds=elapsed_ms / 1000,
+        faithfulness=result.get("faithfulness_score", -1.0),
+        iterations=result.get("iterations", 0),
+        top_score=top_score,
+        error=result.get("error") or None,
+    )
+
+    # Online RAGAS sampling — run evaluation on a sample of live queries
+    import random
+    if settings.online_eval_sample_rate > 0 and random.random() < settings.online_eval_sample_rate:
+        loop.run_in_executor(None, lambda: _run_online_ragas(body.query, result))
 
     # Audit log — non-blocking, never fails the request
     get_audit_logger().log(AuditRecord(
@@ -617,6 +884,8 @@ async def query_documents(request: Request, body: QueryRequest):
         warnings=result.get("warnings", []),
         chunk_scores=result.get("chunk_scores", []),
         faithfulness_score=result.get("faithfulness_score", -1.0),
+        session_id=result.get("session_id", body.session_id or ""),
+        query_type=result.get("query_type", ""),
     )
 
 

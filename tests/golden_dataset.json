@@ -1,0 +1,130 @@
+[
+  {
+    "id": "gd-001",
+    "question": "What is Retrieval-Augmented Generation (RAG)?",
+    "expected_keywords": ["retrieval", "generation", "context", "documents"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Foundational concept — should always be answerable"
+  },
+  {
+    "id": "gd-002",
+    "question": "What embedding model does this system use and why?",
+    "expected_keywords": ["bge", "multilingual", "local", "baai"],
+    "expected_sources_contain": [],
+    "category": "factual",
+    "notes": "System self-knowledge question"
+  },
+  {
+    "id": "gd-003",
+    "question": "What is the chunk size used for document splitting?",
+    "expected_keywords": ["512", "token", "overlap", "128"],
+    "expected_sources_contain": [],
+    "category": "factual",
+    "notes": "Config parameter question"
+  },
+  {
+    "id": "gd-004",
+    "question": "How does hybrid search combine BM25 and dense retrieval?",
+    "expected_keywords": ["bm25", "dense", "hybrid", "alpha", "score"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Phase D feature"
+  },
+  {
+    "id": "gd-005",
+    "question": "What is the difference between parent-child chunking and flat chunking?",
+    "expected_keywords": ["parent", "child", "retrieval", "128", "512"],
+    "expected_sources_contain": [],
+    "category": "comparison",
+    "notes": "Phase D feature comparison"
+  },
+  {
+    "id": "gd-006",
+    "question": "How does CRAG prevent hallucination?",
+    "expected_keywords": ["grade", "relevant", "irrelevant", "discard", "web"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Phase E feature"
+  },
+  {
+    "id": "gd-007",
+    "question": "What OCR technologies are used for scanned documents?",
+    "expected_keywords": ["surya", "tesseract", "ocr", "tier"],
+    "expected_sources_contain": [],
+    "category": "list",
+    "notes": "Phase A/B feature"
+  },
+  {
+    "id": "gd-008",
+    "question": "How does the system handle handwritten documents?",
+    "expected_keywords": ["vision", "ocr", "handwriting", "prompt"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Tier 4 Vision routing"
+  },
+  {
+    "id": "gd-009",
+    "question": "What Indian languages does the system support?",
+    "expected_keywords": ["hindi", "tamil", "telugu", "english", "translate"],
+    "expected_sources_contain": [],
+    "category": "list",
+    "notes": "Multilingual pipeline"
+  },
+  {
+    "id": "gd-010",
+    "question": "What is Reciprocal Rank Fusion and how does it differ from alpha blending?",
+    "expected_keywords": ["rrf", "rank", "fusion", "alpha", "score"],
+    "expected_sources_contain": [],
+    "category": "comparison",
+    "notes": "Phase E feature comparison"
+  },
+  {
+    "id": "gd-011",
+    "question": "How does the step-back prompting technique work?",
+    "expected_keywords": ["abstract", "step", "back", "retrieve", "merge"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Phase E query optimization"
+  },
+  {
+    "id": "gd-012",
+    "question": "What guardrails does the system use to protect against prompt injection?",
+    "expected_keywords": ["injection", "pattern", "guardrail", "400"],
+    "expected_sources_contain": [],
+    "category": "list",
+    "notes": "Security feature"
+  },
+  {
+    "id": "gd-013",
+    "question": "What is HyDE and when should it be used?",
+    "expected_keywords": ["hypothetical", "embed", "hyde", "query"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Query optimization"
+  },
+  {
+    "id": "gd-014",
+    "question": "How does the embedding cache work?",
+    "expected_keywords": ["sha-256", "sqlite", "cache", "hash"],
+    "expected_sources_contain": [],
+    "category": "explanation",
+    "notes": "Phase D feature"
+  },
+  {
+    "id": "gd-015",
+    "question": "What is the maximum number of agent iterations and why?",
+    "expected_keywords": ["5", "iteration", "loop", "indefinitely", "limit"],
+    "expected_sources_contain": [],
+    "category": "factual",
+    "notes": "Agent safety"
+  },
+  {
+    "id": "gd-016",
+    "question": "How do I ingest a new document into the system?",
+    "expected_keywords": ["upload", "ingest", "endpoint", "pdf", "chunk"],
+    "expected_sources_contain": [],
+    "category": "procedural",
+    "notes": "End-to-end ingestion workflow — only procedural category entry"
+  }
+]

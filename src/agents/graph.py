@@ -10,22 +10,27 @@ Our graph:
 │  START  │
 └────┬────┘
      │
-┌────▼─────────┐
-│  route_query │ ← Decides: can docs answer this? needs web?
-└────┬─────────┘
+┌────▼──────────┐
+│  call_model   │ ← LLM decides: call tool OR generate answer
+└────┬──────────┘
      │
 ┌────▼──────────┐     ┌──────────────┐
-│  call_tools   │────▶│  tool_node   │ ← Executes RAG or web search
+│  route_after  │────▶│  tool_node   │ ← Executes RAG or web search
 └────┬──────────┘     └──────┬───────┘
      │◀────────────────────────┘
      │
 ┌────▼──────────┐
-│ generate_ans  │ ← LLM synthesizes answer from retrieved context
+│ generate_ans  │ ← LLM synthesizes + formats structured answer
 └────┬──────────┘
      │
 ┌────▼────┐
 │   END   │
 └─────────┘
+
+Phase E additions:
+- Structured output: classify query type → format answer as table/bullets/prose
+- Conversational memory: inject prior Q&A into system prompt
+- session_id + conversation_history threaded through state
 
 INTERVIEW: Why LangGraph vs LangChain AgentExecutor?
 AgentExecutor = black box. You call it, it loops internally.
@@ -37,24 +42,26 @@ This means:
 - Persistence: save/restore graph state mid-execution
 """
 
+import re
+import uuid
 from functools import lru_cache
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
-from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode
 
 from src.agents.state import AgentState
-from src.agents.tools import AGENT_TOOLS, retrieve_from_documents
+from src.agents.tools import AGENT_TOOLS
 from src.core.config import get_settings
 from src.core.logger import get_logger
+from src.core.tracing import get_callbacks
 
 logger = get_logger(__name__)
 settings = get_settings()
 
 
-def _get_llm():
+def _get_llm(temperature: float | None = None):
     """
     Build the LLM client based on config.
 
@@ -62,27 +69,106 @@ def _get_llm():
     Changing llm_provider in .env switches the entire LLM
     without touching any other code.
     """
+    t = temperature if temperature is not None else settings.llm_temperature
     if settings.llm_provider == "ollama":
         from langchain_ollama import ChatOllama
         return ChatOllama(
             model=settings.llm_model,
-            temperature=settings.llm_temperature,
+            temperature=t,
             base_url=settings.ollama_base_url,
         )
     elif settings.llm_provider == "openai":
         from langchain_openai import ChatOpenAI
         return ChatOpenAI(
             model=settings.llm_model,
-            temperature=settings.llm_temperature,
+            temperature=t,
             api_key=settings.openai_api_key,
         )
     else:
         raise ValueError(f"Unknown LLM provider: {settings.llm_provider}")
 
 
-# ── System Prompt ────────────────────────────────────────────────────────────
-SYSTEM_PROMPT = """You are an expert Enterprise Document Q&A Assistant.
+# ── Structured Output Format Map ──────────────────────────────────────────────
+# Maps detected query type → formatting instruction appended to system prompt.
+_FORMAT_INSTRUCTIONS: dict[str, str] = {
+    "comparison": (
+        "Format your answer as a Markdown comparison table with clearly labelled "
+        "columns. Use a summary sentence after the table."
+    ),
+    "list": (
+        "Format your answer as a numbered or bulleted Markdown list. "
+        "Each item should be one concise line."
+    ),
+    "procedural": (
+        "Format your answer as a numbered step-by-step procedure. "
+        "Each step should start with an action verb."
+    ),
+    "explanation": (
+        "Format your answer as 2-4 clear prose paragraphs. "
+        "Start with a one-sentence definition, then expand."
+    ),
+    "factual": (
+        "Answer in one or two concise sentences. State the fact directly; "
+        "include the source document name."
+    ),
+}
 
+_CLASSIFY_PROMPT = """Classify this query into exactly one category.
+Output ONLY the category name (no punctuation, no explanation).
+
+Categories:
+- comparison  (asks to compare/contrast two or more things)
+- list        (asks for a list of items, examples, or reasons)
+- procedural  (asks how to do something, step-by-step)
+- explanation (asks what something is or how it works)
+- factual     (asks for a specific fact, number, date, or name)
+
+Query: {query}
+
+Category:"""
+
+
+def _classify_query_type(query: str) -> str:
+    """Classify query → format type. Falls back to 'explanation' on error."""
+    if not settings.enable_structured_output:
+        return "explanation"
+    try:
+        llm = _get_llm(temperature=0.0)
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_core.output_parsers import StrOutputParser
+        chain = (
+            ChatPromptTemplate.from_template(_CLASSIFY_PROMPT)
+            | llm
+            | StrOutputParser()
+        )
+        raw = chain.invoke({"query": query}).strip().lower()
+        known = set(_FORMAT_INSTRUCTIONS)
+        for key in known:
+            if key in raw:
+                return key
+        return "explanation"
+    except Exception as e:
+        logger.warning("Query type classification failed: %s", e)
+        return "explanation"
+
+
+def _build_system_prompt(
+    query_type: str,
+    conversation_history: list[tuple[str, str]],
+) -> str:
+    """Compose the system prompt with format instructions + conversation history."""
+    format_instruction = _FORMAT_INSTRUCTIONS.get(query_type, "")
+    history_block = ""
+    if settings.enable_conversational_memory and conversation_history:
+        lines = ["Previous conversation:"]
+        for q, a in conversation_history:
+            lines.append(f"Q: {q}")
+            lines.append(f"A: {a}")
+            lines.append("")
+        history_block = "\n".join(lines).rstrip() + "\n\n"
+
+    return f"""You are an expert Enterprise Document Q&A Assistant.
+{history_block}
 Your job is to answer questions accurately using the provided document context.
 
 RULES:
@@ -91,8 +177,11 @@ RULES:
 3. Base your answer ONLY on retrieved context — never fabricate information.
 4. If context does not contain the answer, clearly say "I don't have information
    about this in the available documents."
-5. Always cite your sources (document name and relevance score).
-6. Be concise but complete. Prefer bullet points for multi-part answers.
+5. Always cite your sources — include document name, page number if available.
+6. PRESERVE exact technical terms from the retrieved context verbatim: model names
+   (e.g. BAAI/bge-m3, gpt-4o-mini), numeric values (e.g. 1024, 512, 0.3),
+   acronyms (e.g. RRF, CRAG, BM25), and version strings. Never paraphrase these.
+7. {format_instruction if format_instruction else "Be concise but complete."}
 
 You have access to these tools:
 - retrieve_from_documents: Search the uploaded document knowledge base
@@ -113,16 +202,37 @@ def node_call_model(state: AgentState) -> dict:
     - A regular AI message: the final answer
     LangGraph inspects the output type to decide next routing.
     """
-    logger.info(f"[node_call_model] iteration={state['iterations']}")
+    logger.info("[node_call_model] iteration=%d", state["iterations"])
 
     llm = _get_llm()
     llm_with_tools = llm.bind_tools(AGENT_TOOLS)
 
-    # Build message list: system + history
-    messages = [SystemMessage(content=SYSTEM_PROMPT)] + list(state["messages"])
+    # Build system prompt with format instructions + conversation history
+    system_prompt = _build_system_prompt(
+        query_type=state.get("query_type", "explanation"),
+        conversation_history=state.get("conversation_history", []),
+    )
 
-    response = llm_with_tools.invoke(messages)
-    logger.info(f"[node_call_model] LLM response type: {type(response).__name__}")
+    # Inject any pre-retrieved chunks from enhanced_graph into the first turn
+    # so the LLM has context without being forced to call the tool again.
+    pre_chunks = state.get("retrieved_chunks", [])
+    messages_to_send = list(state["messages"])
+    if pre_chunks and state["iterations"] == 0:
+        context_lines = []
+        for i, c in enumerate(pre_chunks, 1):
+            src = c.get("source", "unknown")
+            text = c.get("content", "")[:800]
+            context_lines.append(f"[Doc {i} — {src}]\n{text}")
+        context_block = "\n\n---\n\n".join(context_lines)
+        pre_context_msg = HumanMessage(
+            content=f"[Pre-retrieved context — use this to answer the question if relevant]\n\n{context_block}"
+        )
+        messages_to_send = [pre_context_msg] + messages_to_send
+
+    messages = [SystemMessage(content=system_prompt)] + messages_to_send
+    callbacks = get_callbacks(session_id=state.get("session_id"))
+    response = llm_with_tools.invoke(messages, config={"callbacks": callbacks})
+    logger.info("[node_call_model] LLM response type: %s", type(response).__name__)
 
     return {
         "messages": [response],
@@ -142,20 +252,27 @@ def node_generate_answer(state: AgentState) -> dict:
     """
     logger.info("[node_generate_answer] Extracting final answer")
 
-    # Get the last AI message as the answer
     last_message = state["messages"][-1]
     answer = last_message.content if hasattr(last_message, "content") else str(last_message)
 
-    # Extract sources from tool results in conversation history
+    # Primary: extract sources from pre-retrieved chunks (enhanced graph path)
     sources = []
-    for msg in state["messages"]:
-        if hasattr(msg, "content") and isinstance(msg.content, str):
-            # Parse source citations from tool output format
-            import re
-            found = [s.strip() for s in re.findall(r"\[Source \d+: ([^\|]+)\|", msg.content)]
-            sources.extend(found)
+    for c in state.get("retrieved_chunks", []):
+        src = c.get("source") or c.get("source_name") or ""
+        if src:
+            sources.append(src.strip())
 
-    unique_sources = list(dict.fromkeys(sources))  # Deduplicate, preserve order
+    # Fallback: scan tool message results (direct tool-call path)
+    if not sources:
+        for msg in state["messages"]:
+            if hasattr(msg, "content") and isinstance(msg.content, str):
+                found = [s.strip() for s in re.findall(r"\[Source \d+: ([^\|]+)\|", msg.content)]
+                sources.extend(found)
+
+    unique_sources = list(dict.fromkeys(sources))
+
+    # Update conversational memory for next turn
+    _update_memory(state, answer)
 
     return {
         "answer": answer,
@@ -163,9 +280,23 @@ def node_generate_answer(state: AgentState) -> dict:
     }
 
 
+def _update_memory(state: AgentState, answer: str) -> None:
+    """Persist this Q&A pair to the session memory store."""
+    if not settings.enable_conversational_memory:
+        return
+    session_id = state.get("session_id", "")
+    query = state.get("query", "")
+    if session_id and query and answer:
+        try:
+            from src.improvements.memory.conversation_memory import get_memory
+            get_memory().add_turn(session_id, query, answer)
+        except Exception as e:
+            logger.warning("Failed to update conversation memory: %s", e)
+
+
 # ── Routing Logic ────────────────────────────────────────────────────────────
 
-def route_after_model(state: AgentState) -> Literal["tools", "generate_answer", "end"]:
+def route_after_model(state: AgentState) -> Literal["tools", "generate_answer"]:
     """
     Conditional edge: decide what to do after the LLM responds.
 
@@ -179,18 +310,16 @@ def route_after_model(state: AgentState) -> Literal["tools", "generate_answer", 
     Without it, a confused agent can loop forever, burning
     API credits and hanging the request.
     """
-    # Safety check: max iterations
     if state["iterations"] >= settings.agent_max_iterations:
         logger.warning(
-            f"Max iterations ({settings.agent_max_iterations}) reached. "
-            "Forcing answer generation."
+            "Max iterations (%d) reached. Forcing answer generation.",
+            settings.agent_max_iterations,
         )
         return "generate_answer"
 
-    # Check if last message has tool calls
     last_message = state["messages"][-1]
     if hasattr(last_message, "tool_calls") and last_message.tool_calls:
-        logger.info(f"[routing] → tools ({len(last_message.tool_calls)} calls)")
+        logger.info("[routing] → tools (%d calls)", len(last_message.tool_calls))
         return "tools"
 
     logger.info("[routing] → generate_answer")
@@ -217,15 +346,12 @@ def build_agent_graph():
     """
     graph = StateGraph(AgentState)
 
-    # Add nodes
     graph.add_node("call_model", node_call_model)
     graph.add_node("tools", ToolNode(AGENT_TOOLS))
     graph.add_node("generate_answer", node_generate_answer)
 
-    # Entry point
     graph.set_entry_point("call_model")
 
-    # Conditional routing after LLM call
     graph.add_conditional_edges(
         "call_model",
         route_after_model,
@@ -235,10 +361,7 @@ def build_agent_graph():
         }
     )
 
-    # After tools execute, always return to LLM for processing
     graph.add_edge("tools", "call_model")
-
-    # Answer generation leads to END
     graph.add_edge("generate_answer", END)
 
     compiled = graph.compile()
@@ -246,25 +369,44 @@ def build_agent_graph():
     return compiled
 
 
-def run_agent(query: str) -> dict:
+def run_agent(
+    query: str,
+    session_id: str | None = None,
+) -> dict:
     """
     Run the agent graph with a user query.
 
     Args:
-        query: Natural language question
+        query: Natural language question.
+        session_id: Optional session identifier for conversational memory.
+                    A new UUID is generated if not provided.
 
     Returns:
-        dict with 'answer', 'sources', 'iterations' keys
+        dict with 'answer', 'sources', 'iterations', 'error', 'session_id' keys.
 
     INTERVIEW: What does the initial state look like?
     We seed the state with the user's query as a HumanMessage.
-    All other fields start empty — the graph fills them in.
+    query_type is classified once here to avoid redundant LLM calls.
+    conversation_history is loaded from the memory store for this session.
     """
-    logger.info(f"Running agent for query: '{query[:80]}'")
+    logger.info("Running agent for query: '%s'", query[:80])
 
+    session_id = session_id or str(uuid.uuid4())
     graph = build_agent_graph()
 
-    # Initial state
+    # Classify query type once (avoids extra LLM call inside every node)
+    query_type = _classify_query_type(query)
+    logger.info("Query type: %s", query_type)
+
+    # Load conversation history for this session
+    conversation_history: list[tuple[str, str]] = []
+    if settings.enable_conversational_memory:
+        try:
+            from src.improvements.memory.conversation_memory import get_memory
+            conversation_history = get_memory().get_history(session_id)
+        except Exception as e:
+            logger.warning("Failed to load conversation history: %s", e)
+
     initial_state: AgentState = {
         "messages": [HumanMessage(content=query)],
         "query": query,
@@ -273,6 +415,9 @@ def run_agent(query: str) -> dict:
         "answer": "",
         "iterations": 0,
         "error": "",
+        "conversation_history": conversation_history,
+        "session_id": session_id,
+        "query_type": query_type,
     }
 
     try:
@@ -282,12 +427,16 @@ def run_agent(query: str) -> dict:
             "sources": final_state.get("sources", []),
             "iterations": final_state.get("iterations", 0),
             "error": final_state.get("error", ""),
+            "session_id": session_id,
+            "query_type": query_type,
         }
     except Exception as e:
-        logger.exception(f"Agent execution failed: {e}")
+        logger.exception("Agent execution failed: %s", e)
         return {
             "answer": "An error occurred while processing your query.",
             "sources": [],
             "iterations": 0,
             "error": str(e),
+            "session_id": session_id,
+            "query_type": query_type,
         }

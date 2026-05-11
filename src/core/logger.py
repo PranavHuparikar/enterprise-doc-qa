@@ -17,6 +17,9 @@ python-json-logger adds the JSON formatter with zero changes to call sites."
 import logging
 import sys
 from functools import lru_cache
+from pathlib import Path
+
+_LOG_FILE = Path(__file__).parent.parent.parent / "logs" / "app.log"
 
 
 def _configure_root_logger(log_level: str, debug: bool) -> None:
@@ -27,33 +30,40 @@ def _configure_root_logger(log_level: str, debug: bool) -> None:
     if root.handlers:
         return  # Already configured — don't add duplicate handlers
 
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setLevel(level)
+    plain_formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    # ── Stdout handler ───────────────────────────────────────────────────────
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setLevel(level)
 
     if not debug:
-        # ── Production: structured JSON ──────────────────────────────────────
         try:
             from pythonjsonlogger.jsonlogger import JsonFormatter
-            formatter = JsonFormatter(
+            stream_handler.setFormatter(JsonFormatter(
                 fmt="%(asctime)s %(levelname)s %(name)s %(message)s",
                 datefmt="%Y-%m-%dT%H:%M:%S",
                 rename_fields={"levelname": "level", "asctime": "timestamp", "name": "logger"},
-            )
+            ))
         except ImportError:
-            # python-json-logger not installed yet — fall back to plain text
-            formatter = logging.Formatter(
-                fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
+            stream_handler.setFormatter(plain_formatter)
     else:
-        # ── Development: human-readable ──────────────────────────────────────
-        formatter = logging.Formatter(
-            fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
+        stream_handler.setFormatter(plain_formatter)
 
-    handler.setFormatter(formatter)
-    root.addHandler(handler)
+    root.addHandler(stream_handler)
+
+    # ── File handler — always plain text so the log agent can grep it ────────
+    try:
+        _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(_LOG_FILE, encoding="utf-8")
+        file_handler.setLevel(level)
+        file_handler.setFormatter(plain_formatter)
+        root.addHandler(file_handler)
+    except OSError:
+        pass  # Read-only filesystem or permission error — skip file logging
+
     root.setLevel(level)
 
 

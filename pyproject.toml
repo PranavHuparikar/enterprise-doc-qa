@@ -11,3 +11,6 @@ addopts = [
     "--cov-report=html:htmlcov",
 ]
 asyncio_mode = "auto"
+markers = [
+    "slow: requires a live LLM (Ollama or OpenAI) — skipped in fast CI",
+]

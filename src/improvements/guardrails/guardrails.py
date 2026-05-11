@@ -202,7 +202,9 @@ class OutputGuardrails:
     }
 
     # Confidence thresholds
-    LOW_CONFIDENCE_THRESHOLD = 0.4   # Average retrieval score below this → warn
+    # Scores are on the same scale as RETRIEVAL_SCORE_THRESHOLD (RRF or cosine
+    # depending on config). Warn when avg score < 2× the configured pass threshold.
+    LOW_CONFIDENCE_MULTIPLIER = 2.0
     HALLUCINATION_PHRASES = [         # Phrases that suggest LLM is guessing
         "I think", "I believe", "probably", "I'm not sure",
         "might be", "could be", "I'm guessing",
@@ -300,13 +302,16 @@ class OutputGuardrails:
             )
 
         avg_score = sum(retrieval_scores) / len(retrieval_scores)
+        from src.core.config import get_settings as _gs
+        low_threshold = _gs().retrieval_score_threshold * self.LOW_CONFIDENCE_MULTIPLIER
 
-        if avg_score < self.LOW_CONFIDENCE_THRESHOLD:
+        if avg_score < low_threshold:
             return GuardrailCheck(
                 result=GuardrailResult.WARN,
                 check_name="low_confidence",
                 message=(
-                    f"Retrieval confidence is low (avg score: {avg_score:.2f}). "
+                    f"Retrieval confidence is low (avg score: {avg_score:.4f}, "
+                    f"threshold: {low_threshold:.4f}). "
                     "This answer may not be fully supported by your documents."
                 ),
             )

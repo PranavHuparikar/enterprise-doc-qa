@@ -422,6 +422,127 @@ Because every image is tagged with the exact `github.sha` and pushed to ECR, any
 
 ---
 
+## Phase A: Quick-Win Loader Improvements
+
+Four targeted fixes applied to `loader.py` without architectural changes:
+
+**1. Docling added to requirements and configured with a Tesseract backend.**
+The original Docling integration called the converter with default settings, which uses EasyOCR for its internal OCR pass. EasyOCR supports fewer Indian languages and is slower than Tesseract on CPU. Replacing it with `TesseractCliOcrOptions` and the same 11 language packs used by the standalone Tier 3 pass means Docling's built-in OCR uses the same quality language models as the rest of the pipeline.
+
+**2. `MAX_VISION_PAGES` cap.**
+There was no limit on how many Vision API calls could be made for a single document. A 200-page scanned annual report could generate 200 GPT-4o calls. The `max_vision_pages: int = 20` setting was added to `config.py` (configurable via `MAX_VISION_PAGES` env var). Once the counter reaches the cap, Vision is skipped for the remainder of the document.
+
+**3. Language detection sampling fixed.**
+The original `_detect_language()` was passing the full document text to `langdetect`. For long documents this was slow and also misled `langdetect` on multilingual documents where the dominant section happened to be in one script. The fix: sample the first 2,000 characters, which are representative of the document language without performance cost.
+
+**4. DOCX embedded images via Vision.**
+`python-docx` extracts paragraph and table text but ignores embedded images. Diagrams, charts, and scanned inserts in DOCX files were silently dropped. Two new methods were added: `_extract_docx_images()` iterates `doc_obj.part.rels` and finds `ImagePart` objects, and `_describe_image_bytes()` sends raw image bytes to the Vision API and returns a description.
+
+---
+
+## Phase B: Indian Language Stack Upgrade
+
+Three targeted improvements to language detection and translation:
+
+**Surya OCR as Tier 3 primary.**
+Tesseract is accurate on printed text but struggles with Indian scripts in documents with complex fonts or low-quality scans. Surya OCR uses a transformer-based architecture trained specifically on multilingual text recognition. It is loaded lazily with `_surya_load_lock` — a module-level `threading.Lock()` — to prevent concurrent initialisation when parallel page processing is active. The `_LOAD_FAILED` sentinel (a unique `object()`) prevents retrying a failed load: once set, all subsequent calls skip directly to the Tesseract fallback without attempting to import Surya again. If Surya is not installed or its internal API changes, the broad `except ImportError` and `except Exception` handlers in `_tier3_surya()` fall back to Tesseract cleanly.
+
+**Unicode script detection replacing IndicLID.**
+The original plan was to use `IndicLID` for Indian language identification. The challenge: IndicLID's public API has changed across versions, making it fragile as a dependency. The alternative — Unicode script range detection — is more reliable and has zero dependencies. Each Indian script occupies a unique, non-overlapping Unicode block (Devanagari: 0x0900–0x097F, Tamil: 0x0B80–0x0BFF, Telugu: 0x0C00–0x0C7F, etc.). `_detect_indic_script()` counts characters in each block and returns the language code for the dominant block if it exceeds a 5% threshold. For mixed documents — an annual report with English body text but a Hindi title — the 5% threshold correctly identifies the dominant script without misclassifying the minority language. `langdetect` is used as a fallback for Latin-script text where the Unicode approach doesn't apply.
+
+**IndicTrans2 as primary translator.**
+`deep-translator` (Google Translate) was the only translation backend. It works well for short texts and common language pairs but is not optimised for Indian-language pairs. `IndicTrans2` (`ai4bharat/indictrans2-indic-en-1B`) is a 1.2GB HuggingFace model trained specifically on Indic-to-English translation. It uses FLORES-200 language codes (`hin_Deva`, `tam_Taml`, etc.) and requires `forced_bos_token_id` to force English output. The model is loaded lazily with `_indictrans2_load_lock` and the same `_LOAD_FAILED` sentinel pattern as Surya. Long documents are split at paragraph boundaries and translated in batches of 5 paragraphs. If IndicTrans2 is not installed or fails, `_translate_google()` (the old path) is called instead — the API is unchanged from the caller's perspective.
+
+---
+
+## Phase C: Production-Grade Extraction
+
+Four architectural improvements to the extraction pipeline:
+
+**Parallel page processing.**
+Each page in a PDF was previously extracted sequentially in a loop. For a 20-page document, this means all tiers run one after another. The fix: `ThreadPoolExecutor(max_workers=min(4, page_count))` submits all pages concurrently. The Vision counter (`_vision_pages_used`) is protected by `_vision_lock`. The Surya and IndicTrans2 model loading is protected by their respective locks. Results are collected into a dict indexed by page number, then sorted into order after `as_completed()`. The speedup for image-heavy PDFs (which wait on the Vision API call per page) is especially significant — concurrent waits instead of sequential.
+
+**Multi-page table stitching.**
+A table that starts on page 4 and ends on page 5 is extracted as two fragments — the first ending at the page boundary, the second starting fresh. When the splitter later sees these fragments, it may split them further or embed them as independent chunks, breaking row-column relationships. `_stitch_tables()` runs after all pages are assembled: it scans the assembled `page_texts` list and identifies consecutive entries where both end/start with a line matching `^\|.*\|$` (a Markdown table row) with no separator between them. Those entries are merged into one table block before chunking.
+
+**Handwriting routing.**
+The original Vision path used the same prompt regardless of whether the page contained printed text with images or pure handwriting. The new routing logic in `_extract_page()` checks `all_empty = not base_text.strip() and not table_md.strip()` and `possibly_handwritten = (needs_ocr and len(base_text.strip()) < 50 and self._page_has_images(path, page_num))`. If either condition is true, Vision is called with `handwriting=True`, which routes to `_call_vision_handwriting_api()` — a specialised prompt that instructs the model to read character by character, preserve exact names and numbers, and mark illegible portions as `[unclear]` rather than guessing. The standard Vision prompt continues to be used for pages with images but sufficient OCR text.
+
+**Atomic-block chunking in `chunker.py`.**
+`RecursiveCharacterTextSplitter` has no concept of "do not split this block". A Markdown table in a 1,200-character chunk might be split at row 3 of 7, destroying the row-column relationship of the last 4 rows. The fix: before calling `split_text()`, `_protect_atomic_blocks()` scans for consecutive `| … |` lines (Markdown tables) and `[Vision Extract …]` / `[Handwriting Extract …]` blocks from `loader.py`. Each block is replaced with a null-byte placeholder token (`\x00BLOCK_0\x00`, etc.). Null bytes never appear in real document text, so they are safe as delimiters. After splitting, `_restore_atomic_blocks()` replaces the tokens with the original content. The separator list was also changed from `["\n\n", "\n", ". ", " ", ""]` to `["\n## ", "\n### ", "\n#### ", "\n\n", "\n", ". ", " ", ""]` — Docling's Markdown output uses `##`/`###` headers as section boundaries, and splitting at headers first keeps entire sections together whenever they fit within `chunk_size`.
+
+---
+
+## Phase D: Retrieval Quality Improvements
+
+By the end of Phase C the extraction pipeline was solid — pages were parsed reliably, tables stayed intact, handwriting had its own prompt, and parallel processing had cut ingestion time significantly. The next bottleneck was retrieval quality itself. Even with good chunks in the vector store, the system could fail to return the right ones, or return the right ones without enough context for the LLM to produce a precise answer.
+
+---
+
+### The Precision-vs-Context Tradeoff: Parent-Child Chunking
+
+The chunking strategy had always been a single decision: choose a chunk size. 512 tokens gave the LLM enough context per chunk. But there was a tension that became clear after examining cases where retrieval succeeded but the answer was still imprecise.
+
+A 512-token chunk is large enough to contain an answer — but that same large embedding represents a broad area of the semantic space. When a user asks "What is the net margin?", the 512-token chunk that contains the answer also contains surrounding prose about gross revenue, operating costs, and footnotes. The embedding averages over all of this, which pulls it away from the specific number being asked about.
+
+The solution was to separate the retrieval unit from the context unit. Child chunks of 128 tokens are embedded and stored in the vector store — small enough that their embeddings are precise. Each child chunk carries its parent's text (the surrounding 512 tokens) in `metadata["parent_content"]`. When `VectorStore.search()` returns results, it returns the parent text to the LLM, not the child. Retrieval is precise because it operates on 128-token windows. Context is rich because the LLM receives the 512-token parent.
+
+This feature is off by default (`enable_parent_child_chunking=False`) because enabling it requires re-ingesting all documents — the child chunks need to be created and the parent content stored in metadata. Turning it on mid-deployment without re-ingestion would leave old full-size chunks alongside new child chunks, mixing two retrieval strategies in the same index.
+
+Section title and page number were also extracted as metadata at this stage (`metadata["section"]`, `metadata["page_number"]`). These are used for metadata filtering — described next — and also appear in citations, which makes it easier for users to locate the source passage.
+
+---
+
+### Why Dense-Only Retrieval Has a Blind Spot: BM25 Hybrid Search
+
+Dense retrieval works by semantic similarity. Two sentences that mean the same thing, even if they share no words, will have similar embeddings. This is powerful for paraphrased queries — but it has a specific blind spot.
+
+Product codes, invoice numbers, employee IDs, proper names, and exact figures are not paraphrased in documents. "Invoice INV-2024-0042" appears exactly as written or not at all. A dense model, trained on semantic similarity between sentences, does not give strong weight to exact token matching. If a user asks "What is the status of invoice INV-2024-0042?", the dense model retrieves chunks about invoice statuses in general — good semantic proximity — but may miss the specific chunk that contains the literal string "INV-2024-0042".
+
+BM25 is the established solution. It is a bag-of-words scoring function that counts term frequencies and applies inverse document frequency. It does not understand meaning — but it is excellent at exact and near-exact term matching. The combination addresses both failure modes.
+
+The design decision was late fusion — run dense retrieval and BM25 retrieval independently and blend their scores, rather than building a combined index. The reasons: simplicity, independent upgradability, and the ability to tune the balance with a single scalar.
+
+The blending formula is: `final = alpha × dense_score + (1 - alpha) × bm25_score` with `hybrid_alpha=0.5` as the default. At 0.5 the two signals have equal weight. Raising alpha towards 1.0 biases towards semantic matching; lowering it biases towards term matching.
+
+One design detail that took iteration: BM25 scores are unbounded and depend on corpus size and document length. A BM25 score of 8.3 and a dense cosine score of 0.72 are on completely different scales. Blending them directly gives BM25 scores arbitrary and unpredictable weight. The fix was normalisation: before blending, BM25 scores are divided by the maximum BM25 score in the result set, mapping them to `[0, 1]`.
+
+The BM25 index is persisted as a pickle file (the corpus list) so it survives restarts without re-building from the vector store. It is built once during ingestion and updated incrementally. If the `rank-bm25` package is not installed, `VectorStore.search()` falls back to dense-only retrieval — the feature is additive, not required for operation.
+
+---
+
+### The Re-Ingestion Cost Problem: Embedding Cache
+
+Re-ingesting a large document collection is expensive in two ways: time and embedding compute. For a 500-page annual report split into 2,000 chunks, re-embedding everything when only 10 pages changed is wasteful.
+
+The embedding cache addresses this. It is a SQLite database that maps `SHA-256(text) → pickled_embedding`. Before calling the embedding model on a chunk, the text is hashed and the cache is checked. If the hash is found, the stored embedding is returned without a model call. If not, the model runs and the result is stored.
+
+The SHA-256 hash guarantees that two chunks with identical text always map to the same cache key. A chunk that changed — even by one character — has a different hash and bypasses the cache. This means the cache is both safe and effective: safe because changed content always re-embeds, effective because unchanged content never re-embeds.
+
+The cache is configured with `enable_embedding_cache=True` and `embedding_cache_path`. For large document sets, the first ingestion is slow; every subsequent re-ingestion (after document updates) is dramatically faster.
+
+---
+
+### GPU Auto-Detect and Batch Auto-Tune
+
+Running 2,000 embeddings on CPU at 500ms per batch is a real bottleneck. But the deployment environment varies: some machines have CUDA GPUs, some have Apple Silicon (MPS), and production containers typically run on CPU.
+
+The auto-detection chain tries in order: CUDA, then MPS, then CPU. Setting `embedding_device="auto"` runs this detection at startup. The device is selected once and applied to all subsequent embedding calls.
+
+Batch size also matters. A GPU with 8GB VRAM can handle 64 chunks per batch; a CPU benefits from smaller batches of 16 to avoid memory pressure on multi-tenant machines. Setting `embedding_batch_size=0` triggers auto-tuning: 64 on GPU, 16 on CPU.
+
+---
+
+### fp16 Vector Quantization
+
+Vector storage is measurable at scale. 2 million chunks at 1024 dimensions each, stored as float32, is 8GB. The same data in float16 is 4GB.
+
+fp16 quantization converts the numpy float32 output of the embedding model to float16 after encoding. The cosine similarity loss from this conversion is less than 1% — cosine similarity measures angle, which is nearly insensitive to the magnitude precision that float32 provides over float16.
+
+The feature is off by default (`use_fp16_embeddings=False`) because it requires awareness downstream: Pinecone and ChromaDB both accept float32 by default, and some libraries will upcast back to float32 on retrieval. Enabling it is a storage optimisation for deployments that have measured the tradeoff and accepted the 1% precision loss.
+
+---
+
 ## What Was Learned
 
 Looking back, three things stand out as things to do differently from the start:
@@ -461,3 +582,278 @@ The system as it stands:
 - Cost per query: ~$0.0005 (effective ~$0.00033 after cache)
 - Test coverage: ~65% on src/
 - CI run time: under 5 minutes (zero API cost)
+
+---
+
+## Phase E: Query Pipeline Improvements
+
+After completing the storage and retrieval layer (Phase D), the focus shifted to the query side: what happens between a user submitting a question and the agent returning an answer.
+
+### What was missing
+
+The agent returned good answers for direct, well-formed queries, but had identifiable failure modes:
+- Follow-up questions ignored prior context ("what about the next section?" returned generic results)
+- Answers to comparison queries were inconsistent prose when a table was needed
+- Specific questions about exact figures sometimes missed the context they needed
+- Retrieved chunks sometimes included completely off-topic content that diluted the answer
+- Hybrid merge (alpha-blend) worked but was sensitive to score scale differences between dense and BM25
+
+### What was built (12 improvements)
+
+**Query side:**
+- Step-back prompting: generate an abstract version of the query, retrieve for both original + abstract, merge results
+- Conversational memory: session-scoped rolling window of Q&A pairs injected into system prompt for follow-up resolution
+- Structured output: classify query type → instruct LLM to format answer as table/bullets/steps/prose/sentence
+
+**Retrieval side:**
+- CRAG (Corrective RAG): grade each retrieved chunk as relevant/ambiguous/irrelevant; drop irrelevant; trigger web fallback if too few survive
+- Contextual compression: LLM extracts only the relevant excerpt from each chunk (off by default; expensive but improves precision)
+- RRF (Reciprocal Rank Fusion): replaces alpha-blend hybrid merge — rank position only, immune to scale differences between dense and BM25 scores
+- Incremental ingestion: skip re-embedding chunks whose chunk_id already exists in the vector store
+
+**Data ingestion:**
+- URL ingestion: fetch web pages, strip HTML noise, convert to Markdown, run through standard pipeline via `POST /ingest/url`
+- Incremental ingestion (storage side)
+
+**Quality and observability:**
+- Citation quality: page number + section header in every source tag
+- Online RAGAS: 5% of live queries sampled and evaluated asynchronously; results in audit log
+- Golden dataset regression: 15 curated Q&A pairs across 5 query types, `@pytest.mark.slow` in CI
+
+### Updated state
+
+After Phase E:
+- 5-tier PDF extraction + Phase A/B/C multilingual pipeline (unchanged)
+- Phase D: parent-child chunking, hybrid search, embedding cache, GPU tuning, metadata filtering
+- Phase E: step-back, conversational memory, CRAG, RRF, incremental ingestion, URL ingestion, structured output, online RAGAS, golden regression
+- LangGraph agent with explicit state: session_id, conversation_history, query_type
+- 12 new config settings all with sensible defaults — system boots without changing .env
+
+---
+
+## Phase F: Production Observability (added 2026-05-10)
+
+**Goal:** Production-grade monitoring, distributed state, and reliable async processing.
+
+**What was added:**
+
+**Metrics and alerting:**
+- Prometheus metrics (`src/core/metrics.py`): counters, histograms, gauges registered as module singletons; `/metrics` endpoint in Prometheus text format
+- Grafana dashboard: 12 panels in 4 rows (Overview, Latency, Quality, Ingestion); auto-provisioned via JSON provisioning
+- Prometheus alert rules: 10 PromQL rules — critical/warning/info severity tiers
+
+**Tracing:**
+- `src/core/tracing.py`: `get_callbacks(session_id)` returns LangSmith + Langfuse handlers simultaneously; LLM node passes callbacks to every invocation; traces tagged by session_id
+
+**Redis:**
+- `RedisConversationMemory` (`src/improvements/memory/redis_memory.py`): Redis list per session, LPUSH/LTRIM/EXPIRE pattern; same API as in-memory version
+- `RedisSemanticCache` (`src/improvements/caching/redis_cache.py`): exact hash via SETEX, embedding vectors in Redis hash, cosine similarity on load, max_entries eviction
+- Both backends degrade gracefully when Redis is unreachable
+
+**Celery:**
+- `src/workers/celery_app.py`: Celery app with `task_always_eager=True` fallback when no broker configured
+- `src/workers/tasks.py`: `ingest_document_task` and `ingest_url_task` — 3 retries, transient vs permanent error classification
+- `/ingest/async` dispatches to Celery when `REDIS_URL` or `CELERY_BROKER_URL` set; `/ingest/status` enriches with live Celery task state
+
+**Streamlit UI:**
+- `session_id` persisted in `st.session_state` across chat turns; passed to every query; updated from response
+- URL ingestion form added to sidebar
+- `query_type` badge rendered after each answer (comparison/list/procedural/explanation/factual)
+- Session ID shown in "Clear Chat" row so users can verify continuity
+
+### Updated state
+
+After Phase F:
+- Full observability: Prometheus + Grafana + alert rules
+- Full traceability: LangSmith and/or Langfuse per-request traces
+- Distributed state: Redis for conversation memory, semantic cache, Celery broker
+- Reliable async ingestion: Celery with retry, Flower monitoring
+- Streamlit UI updated with session continuity, URL ingestion, query type badges
+- All 6 documentation files updated with Phase F content
+
+---
+
+## Phase G: Architecture Optimization — Parallel Query Pipeline
+
+After Phase F, the system was functionally complete. The next question: where is the time actually going per query? A profiling pass on a typical query revealed the two biggest latency contributors in the Phase E additions were **CRAG grading** and **contextual compression** — both implemented as serial for-loops over retrieved chunks.
+
+---
+
+### The Serial CRAG Bottleneck
+
+CRAG's original implementation was straightforward:
+
+```python
+graded: list[GradedChunk] = []
+for chunk in chunks:
+    try:
+        raw = self._chain.invoke({"query": query, "chunk": chunk.content[:800]}).strip().lower()
+        grade = "irrelevant" if "irrelevant" in raw else ("ambiguous" if "ambiguous" in raw else "relevant")
+    except Exception:
+        grade = "ambiguous"
+    graded.append(GradedChunk(chunk=chunk, grade=grade))
+```
+
+Each LLM call takes 400–1200ms. With 5 chunks, that's 2000–6000ms of serial waiting. The chunks are completely independent — there is no reason to wait for chunk 1's grade before starting chunk 2's grade.
+
+**The fix**: Extract the loop body into `_grade_one(chunk: RetrievedChunk) -> GradedChunk` and run all chunks concurrently with `ThreadPoolExecutor.map()`:
+
+```python
+def _grade_one(chunk: RetrievedChunk) -> GradedChunk:
+    try:
+        raw = self._chain.invoke({"query": query, "chunk": chunk.content[:800]}).strip().lower()
+        grade = "irrelevant" if "irrelevant" in raw else ("ambiguous" if "ambiguous" in raw else "relevant")
+    except Exception as e:
+        logger.warning("CRAG grading failed for chunk from %s: %s", chunk.source_name, e)
+        grade = "ambiguous"
+    return GradedChunk(chunk=chunk, grade=grade)
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=min(len(chunks), 8)) as ex:
+    graded: list[GradedChunk] = list(ex.map(_grade_one, chunks))
+```
+
+**Result**: 5 chunks × 800ms serial → ~800ms concurrent. A roughly 5× latency reduction for the grading step.
+
+**Why `ex.map()` instead of `ex.submit()` + `as_completed()`**: `map()` preserves order. CRAG grading doesn't care about order (all grades are independent), but using `map()` ensures the result list aligns with the input list without any manual bookkeeping.
+
+---
+
+### The Serial Contextual Compression Bottleneck
+
+Same pattern: the original compressor was a serial for-loop over chunks. Same fix: `_compress_one()` closure inside `compress()` (so it captures `query` and `chain` from the outer scope), `ThreadPoolExecutor.map()`:
+
+```python
+def _compress_one(chunk: RetrievedChunk) -> RetrievedChunk | None:
+    try:
+        excerpt = self._chain.invoke({"query": query, "chunk": chunk.content}).strip()
+    except Exception as e:
+        logger.warning("Compression failed for chunk from %s: %s", chunk.source_name, e)
+        return chunk  # graceful fallback: keep original
+
+    if "[NOT RELEVANT]" in excerpt or len(excerpt) < min_length:
+        return None  # drop
+    return RetrievedChunk(content=excerpt, source_name=chunk.source_name, ...)
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=min(len(chunks), 8)) as ex:
+    results = list(ex.map(_compress_one, chunks))
+compressed = [r for r in results if r is not None]
+```
+
+**Why `min(len(chunks), 8)` for `max_workers`?** Thread pool overhead is not zero. Spawning 8 threads for 2 chunks wastes resources. The `min()` caps the pool size at the actual number of items, so single-chunk compression runs in exactly 1 thread with no overhead.
+
+---
+
+### Test Continuity Under Parallelization
+
+A critical question before merging: would the existing tests break? The test suite for CRAG and contextual compression uses `MagicMock` with `side_effect` lists:
+
+```python
+mock_chain = MagicMock()
+mock_chain.invoke.side_effect = ["relevant", "irrelevant", "ambiguous"]
+```
+
+With the serial for-loop, the three calls consume `side_effect[0]`, `side_effect[1]`, `side_effect[2]` in order. With `ThreadPoolExecutor.map()`, the items are submitted in input order and `map()` returns results in input order — but the threads may execute in any order.
+
+The concern: does execution-order randomness break `side_effect` consumption?
+
+**Answer**: No. `MagicMock.side_effect` is consumed by call order, not by thread scheduling order. `ThreadPoolExecutor.map()` submits all items before any thread starts executing (the submission loop is single-threaded). The side effect sequence may be consumed in a different order than input order, but since the test assertions check the result list (which `map()` returns in input order), the test still passes.
+
+All 7 tests in `test_crag.py` and all 7 in `test_contextual_compressor.py` continued to pass unchanged after the parallelization. Mock-based tests are implementation-agnostic — they don't care whether the logic is serial or parallel.
+
+---
+
+## Phase H: Multi-Agent SDK System
+
+The Phase E multi-agent evaluation was minimal — a few Python scripts that called the API and compared output. Phase H redesigned it from scratch as a proper agent architecture using the Anthropic API directly (not via LangChain).
+
+---
+
+### Why Not LangGraph for the Orchestrator?
+
+The RAG pipeline uses LangGraph for the query loop. Why not use it for the orchestrator too?
+
+Three reasons:
+
+1. **The orchestrator agents need to run different Claude model instances with different system prompts.** LangGraph nodes share one graph's configuration. To give the DiagnosticAgent a different persona and tool set from the EvalAgent, you'd need either a separate compiled graph per agent type or a complex dispatch mechanism.
+
+2. **The orchestrator loop terminates based on tool results, not a fixed graph structure.** The EvalAgent's output determines whether the DiagnosticAgent runs at all. LangGraph's conditional edges can model this, but the logic is cleaner as Python: `if pass_rate < 0.8: run_parallel_diagnosis()`.
+
+3. **The tool-use loop in the Anthropic SDK is 40 lines of code.** AgentRunner in `base.py` is a minimal, readable implementation of the exact same loop LangChain and LangGraph wrap. For the orchestrator, the wrapping adds more complexity than it removes.
+
+---
+
+### AgentRunner: The Core Primitive
+
+`AgentRunner` is a single class that takes a system prompt, a list of tool schemas (Anthropic format), and a dict of tool handlers, then runs the standard agentic loop:
+
+1. Call `client.messages.create()` with current message history.
+2. If `stop_reason == "end_turn"`: return the last text block.
+3. If `stop_reason == "tool_use"`: execute each tool call, append results as `tool_result` messages, go to step 1.
+4. If `iteration >= max_iterations`: return a "reached limit" message.
+
+The retry logic (`_call_api()`) wraps step 1 with exponential backoff for transient errors. This means a long multi-agent run (30+ minutes, 60+ LLM calls) can survive a brief API overload without the entire session failing.
+
+The `shared_state` injection in `run()` prepends accumulated context from the orchestrator's blackboard to the task message. Agents don't re-discover what previous agents already found — they start with that knowledge already in front of them.
+
+---
+
+### The Blackboard Pattern
+
+The blackboard is a plain Python `dict` owned by the orchestrator. Every tool handler is a closure over it. After each agent run, the handler extracts key facts from the result text and writes them back:
+
+```
+Before EvalAgent runs:  shared_state = {}
+After EvalAgent runs:   shared_state = {
+    "eval_report": "Pass rate was 87.5%...",
+    "pass_rate": 0.875,
+    "failing_ids": "gd-003, gd-007"
+}
+DiagnosticAgent receives: task = "[Context from previous agents]\n  pass_rate: 0.875\n  failing_ids: gd-003, gd-007\n\n<actual task>"
+```
+
+The extraction uses lightweight regex rather than asking Claude to parse its own previous output. `_extract_pass_rate()` looks for "pass rate: 87.5%" or "14/16 passed"; `_extract_failing_ids()` finds all `gd-NNN` patterns. Regex is faster, cheaper, and deterministic for these structured patterns.
+
+---
+
+### Why Parallel Sub-Agents?
+
+The diagnosis phase involves two agents with different purposes:
+- **DiagnosticAgent**: Inspects retrieval configuration, runs debug searches, identifies why specific questions fail.
+- **LogAgent**: Reads audit logs, summarises error patterns, checks metric trends.
+
+Both need the eval results (already in `shared_state`). Neither needs the other's output before starting. They are textbook candidates for parallel execution.
+
+A new `run_parallel_diagnosis` tool was added to the orchestrator's tool schema. The orchestrator's system prompt explicitly prefers it over separate calls: "Use `run_parallel_diagnosis` (NOT separate calls) — it runs DiagnosticAgent and LogAgent concurrently, saving ~50% time."
+
+The implementation copies `shared_state` before passing to each sub-agent (`dict(shared_state)`) — a snapshot, not the live reference. This prevents race conditions where one agent's result writes a key while the other is still reading it.
+
+---
+
+### Session Design: One Run, One Shared State
+
+The entire orchestration session (eval → diagnose → fix → verify → report) operates over one `shared_state` dict created at the start of `run()`. No database, no Redis, no file system — the blackboard is in-process memory for the duration of one orchestrator call.
+
+This is intentional. The orchestrator runs for 5–15 minutes on a single machine. The overhead of serialising findings to Redis for a 15-minute process is pure waste. The findings are transient — they describe the state of the RAG system *at the time of the run*. Persisting them past the run's lifetime would require a GC policy, a schema, and migration logic. The only persistent output is the final `IMPROVEMENT_REPORT.md` written by `write_improvement_report`.
+
+---
+
+### What the Orchestrator Can and Cannot Do
+
+**Can do:**
+- Evaluate the live API against the golden dataset
+- Read application logs and audit database
+- Diagnose why specific questions fail (debug retrieval, inspect chunk content)
+- Apply a limited set of safe configuration changes (7 whitelisted settings)
+- Verify that a fix improved pass rate before writing the report
+- Run RAGAS evaluation for LLM quality metrics
+
+**Cannot do:**
+- Modify source code (not in tool list — only config)
+- Apply more than 2 config fixes per session (hardcoded guard in system prompt)
+- Access production secrets or credentials
+- Make changes that aren't reversible (every `apply_config_fix` is undoable with another call)
+
+This is a deliberate constraint. The orchestrator has enough autonomy to be useful (evaluate → diagnose → fix → verify) but not enough to cause irreversible damage (no code writes, limited fix count, config-only changes).
+

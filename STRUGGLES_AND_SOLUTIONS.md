@@ -243,16 +243,23 @@ These changes were rolled back because they introduced a regression — queries 
 ### Current state
 The system uses `gpt-4o-mini` with the original prompt and 2x zoom. This produces occasional name errors on handwritten proper nouns but doesn't break the broader query pipeline.
 
-### Known limitation and future fix
-For production-grade handwriting recognition, the correct approach is a specialised HTR service:
-- **Google Cloud Vision API** (Document AI) — state-of-the-art handwriting OCR
-- **Azure Document Intelligence** — strong on structured forms and certificates
-- **AWS Textract** — good for mixed print + handwritten documents
+### Implemented fix (Phase C)
 
-These are dedicated OCR systems trained specifically on handwriting recognition, not generative LLMs being asked to read handwriting as a secondary skill. Integration would replace `_tier3_ocr()` and `_tier4_vision()` with a single cloud OCR call.
+Rather than a third-party cloud HTR service, the solution was a dedicated Vision path for handwriting within our existing pipeline. Two changes were made:
+
+**1. Handwriting detection.** In `_extract_page()`, after Tier 1–3 extraction, the code checks:
+```python
+all_empty = not base_text.strip() and not table_md.strip()
+possibly_handwritten = (needs_ocr and len(base_text.strip()) < 50 and self._page_has_images(path, page_num))
+```
+If either condition is true, Vision is called with `handwriting=True`.
+
+**2. Specialised handwriting prompt.** `_call_vision_handwriting_api()` uses a different system prompt from the standard Vision path: it instructs GPT-4o-mini to read character by character, preserve exact names and numbers without probabilistic completion, mark uncertain characters as `[unclear]` rather than guessing, and transcribe form fields with their labels. This reduces the model's tendency to fill in plausible-sounding variants for unfamiliar proper nouns.
+
+The result: pages with minimal OCR text or pure handwriting now get a purpose-built extraction path rather than the general image-description prompt, improving accuracy on structured handwritten documents (medical certificates, delivery forms, sign-off sheets).
 
 ### Lesson
-GPT-4o Vision is excellent for *understanding* images and *describing* visual content. It is mediocre at strict character-accurate transcription of handwritten proper nouns. Use generative Vision for comprehension; use specialised OCR for strict transcription.
+GPT-4o Vision is excellent for *understanding* images and *describing* visual content. For strict character-accurate transcription of handwritten text, the same model performs better when the prompt explicitly constrains its behaviour — instructing it to report what it literally sees rather than predicting what is likely.
 
 ---
 
@@ -286,6 +293,139 @@ When a system is working, treat it as a baseline. Make one change at a time, tes
 
 ---
 
+## 11. Surya Model Init Race Condition Under Parallel Processing
+
+### What happened
+After adding `ThreadPoolExecutor` for parallel page extraction (Phase C), occasional `AttributeError: 'NoneType' object has no attribute 'eval'` exceptions appeared when Surya's OCR model was used in a parallel context.
+
+### Why
+Multiple threads simultaneously entered `_tier3_surya()`. Each thread checked `DocumentLoader._surya_rec_model is None` — all saw `None` because the first thread had not yet finished loading. All threads began loading the model concurrently. Loading Surya involves downloading weights, setting up the model, and moving it to the correct device. A thread that started loading later could see a partially-initialised model assigned to the class variable by an earlier thread.
+
+### Fix
+Two guards were added:
+
+1. **`_surya_load_lock`** — a module-level `threading.Lock()`. The entire model loading block runs under `with _surya_load_lock:`. A thread that arrives while another is loading waits until the first thread finishes, then checks the class variable again and skips loading (already done).
+
+2. **`_LOAD_FAILED` sentinel** — a unique `object()` at module level. If loading fails (any exception), the class variable is set to `_LOAD_FAILED` (not `None`). Subsequent calls check `if cls._surya_rec_model is _LOAD_FAILED` and immediately fall back to Tesseract without retrying. This prevents every parallel thread from repeatedly attempting an operation that has already been proven to fail.
+
+### Lesson
+Lazy loading of heavy models in a multi-threaded context requires two separate guards: a lock to prevent concurrent initialisation, and a failure sentinel to prevent thundering-herd retries after a failed load. Checking `is None` alone is not thread-safe.
+
+---
+
+## 12. IndicTrans2 `forced_bos_token_id` `KeyError`
+
+### What happened
+When running translation via IndicTrans2 on some environments:
+```
+KeyError: 'eng_Latn'
+```
+from `tokenizer.lang_code_to_id["eng_Latn"]`.
+
+### Why
+`ai4bharat/indictrans2-indic-en-1B` uses a custom tokenizer. The `lang_code_to_id` dict exists in some tokenizer versions but not all — its presence depends on whether the tokenizer was loaded from a local cache or freshly downloaded, and which version of the `transformers` library resolved the remote config. The lookup is needed to set `forced_bos_token_id`, which instructs the model to always produce English output regardless of input language.
+
+### Fix
+Primary lookup with fallback:
+```python
+try:
+    bos_id = tokenizer.lang_code_to_id["eng_Latn"]
+except (KeyError, AttributeError):
+    bos_id = tokenizer.convert_tokens_to_ids("eng_Latn")
+```
+`convert_tokens_to_ids` is a stable method on all HuggingFace tokenizers and correctly returns the token ID even when `lang_code_to_id` is absent.
+
+### Lesson
+When using a non-standard tokenizer from a research model, never assume dict attributes exist. Always wrap lookups with `try/except` and provide a fallback using the standard HuggingFace tokenizer API.
+
+---
+
+## 13. Markdown Tables Split Mid-Row by Text Splitter
+
+### What happened
+After ingesting a financial report, a query asking "What was Q3 operating profit?" returned a chunk that began mid-table:
+```
+| 510 | 19% |
+| Q4 | 620 | ...
+```
+with no header row and no context for which column was which value.
+
+### Why
+`RecursiveCharacterTextSplitter` treats tables as regular text. A 7-row table at the end of a 512-character chunk overflows the limit at row 4. The splitter cuts at the nearest separator — in this case, a newline mid-table. The result: two chunks, each containing half a table with no header context in the second chunk.
+
+### Fix
+`_protect_atomic_blocks()` in `chunker.py` scans the text before splitting using:
+```python
+table_pattern = re.compile(r"((?:^\|[^\n]*\|\n?)+)", re.MULTILINE)
+text = table_pattern.sub(lambda m: _placeholder(m.group(0)), text)
+```
+Consecutive `| … |` lines are replaced with a single-line placeholder token (`\x00BLOCK_0\x00`). The splitter sees the placeholder as one token and cannot split it. After splitting, `_restore_atomic_blocks()` replaces the placeholder with the full original table. The same protection is applied to `[Vision Extract …]` and `[Handwriting Extract …]` blocks.
+
+### Lesson
+Generic text splitters are unaware of structure. Any block that must be kept atomic — tables, code fences, JSON objects — needs explicit protection before the splitter sees it.
+
+---
+
+## 14. BM25 Score Merging — Normalisation Before Alpha Blend
+
+### What happened
+After implementing hybrid search, queries that contained product codes or exact figures returned unexpectedly poor results. Enabling `enable_hybrid_search=True` sometimes made retrieval *worse* than dense-only for these cases.
+
+### Why
+BM25 scores are unbounded. For a small corpus they might range from 0 to 3; for a large corpus with long documents, the same query might produce BM25 scores of 0 to 40. Cosine similarity is always `[0, 1]`. When blending with `final = 0.5 × dense + 0.5 × bm25`, a BM25 score of 12 dwarfs a cosine score of 0.7. The result: BM25 dominates the blend with arbitrary weight depending on corpus size, and the `alpha` parameter stops behaving predictably. In some test runs, a chunk with cosine 0.75 (highly relevant by dense) was ranked below a chunk with cosine 0.35 and BM25 3.1 because the raw BM25 score outweighed the dense signal.
+
+### Fix
+Normalise BM25 scores before blending. Divide every BM25 score in the result set by the maximum BM25 score in that set:
+```python
+max_bm25 = max(bm25_scores.values()) if bm25_scores else 1.0
+normalised = {doc_id: score / max_bm25 for doc_id, score in bm25_scores.items()}
+```
+After normalisation, the top-scoring BM25 result always receives 1.0 and all others receive a value in `[0, 1]`, making the scale consistent with cosine similarity. The `alpha` parameter now behaves as intended: `alpha=0.5` gives genuinely equal weight to both signals.
+
+### Lesson
+When blending scores from two different retrieval systems, always normalise to a common range before applying weights. Unbounded scores (BM25, BM25+, TF-IDF) must be normalised per result set, not globally, because the maximum value changes with each query and corpus.
+
+---
+
+## 15. ChromaDB Metadata Type Constraint
+
+### What happened
+After adding section and page number extraction to chunk metadata (`metadata["section"]`, `metadata["page_number"]`), ingestion began failing intermittently with:
+```
+ValueError: Expected metadata value to be one of (str, int, float, bool),
+got None for key 'section'
+```
+Some documents had pages without a detectable section heading. `metadata["section"]` was set to `None` for those pages. A separate error appeared on a different document:
+```
+ValueError: Expected metadata value to be a scalar, got list for key 'languages'
+```
+
+### Why
+ChromaDB's `where` clause and metadata storage impose strict type constraints. Metadata values must be `str`, `int`, `float`, or `bool`. `None` is not allowed — ChromaDB rejects it at upsert time. Python lists are also not allowed as metadata values; they must be serialised to a string first. These constraints exist because ChromaDB uses SQLite for metadata storage and maps directly to SQLite column types.
+
+The `languages` field had been stored as `["en", "hi"]` (a list) from the multilingual detection step. This worked fine in Pinecone, which accepts more flexible metadata, but failed in ChromaDB.
+
+The second category of failures came from metadata filtering: a `where` clause like `{"section": None}` raises an error rather than matching documents where section is absent. This made filtering for "documents without a section" impossible through the standard interface.
+
+### Fix
+Two changes were made in `vector_store.py`:
+
+1. **Sanitise metadata before upsert.** A `_sanitise_metadata()` helper converts all values:
+   - `None` → `""` (empty string) for string fields, `-1` for integer fields
+   - `list` → `json.dumps(list)` (serialise to JSON string)
+   - `bool` preserved as-is
+   - `int`, `float`, `str` preserved as-is
+   Any other type is converted with `str()`.
+
+2. **`_to_chroma_filter()` rejects `None` values.** If the caller passes `{"section": None}` as a filter, the converter skips that key rather than passing it to ChromaDB (which would raise an error). A warning is logged.
+
+The `_to_pinecone_filter()` converter was also updated for consistency, though Pinecone is more permissive and did not fail on the original values.
+
+### Lesson
+ChromaDB and Pinecone have different metadata type constraints. Code that targets both backends must sanitise metadata to the most restrictive common subset before upsert. Never assume that metadata values from a document extraction pipeline are already in a form that a vector store will accept — extraction produces arbitrary Python types, and vector stores expect strict scalars.
+
+---
+
 ## Summary Table
 
 | # | Problem | Root Cause | Fix |
@@ -298,5 +438,153 @@ When a system is working, treat it as a baseline. Make one change at a time, tes
 | 6 | `TypeError` in `settings_customise_sources` | pydantic-settings keyword arg name changed between minor versions | Added `**kwargs` to absorb any extra keyword args |
 | 7 | Camera-photo PDFs produce 0 chunks | Inline images invisible to `get_images()`, OCR needs poppler, our own skip-Vision rule | Extended image detection, added force-Vision last-resort, fixed OCR-skip rule |
 | 8 | Queries return "no information" | Score threshold 0.3 filters Vision-extracted chunks (score ~0.18–0.25) | Lowered threshold to 0.15, added `/debug/search` endpoint |
-| 9 | Handwritten names mangled | GPT-4o-mini predicts probable names rather than reading exact letters | Partial improvements reverted; known limitation |
+| 9 | Handwritten names mangled | GPT-4o-mini predicts probable names rather than reading exact letters | Dedicated `_call_vision_handwriting_api()` prompt + per-page handwriting routing |
 | 10 | Changes broke working queries | `lru_cache` settings freeze, ingestion-time vs query-time change confusion | Reverted to last confirmed-working baseline |
+| 11 | Surya model init race condition under parallel page processing | Multiple threads attempted concurrent `load_model()` calls; partial initialisation visible to other threads | `_surya_load_lock` + `_LOAD_FAILED` sentinel; load once, skip cleanly on failure |
+| 12 | IndicTrans2 `forced_bos_token_id` lookup failed | `tokenizer.lang_code_to_id["eng_Latn"]` raised `KeyError` on some tokenizer versions | Try primary lookup, fall back to `tokenizer.convert_tokens_to_ids("eng_Latn")` |
+| 13 | Tables split mid-row by text splitter | `RecursiveCharacterTextSplitter` has no block-protection concept | Null-byte placeholder tokens in `_protect_atomic_blocks()`; restored after splitting |
+| 14 | BM25 score merging — normalisation before alpha blend | Raw BM25 scores are unbounded (0 to ∞) while cosine similarity is `[0, 1]`; blending without normalising overweights BM25 | Normalise BM25 by dividing by max score in result set before blending |
+| 15 | ChromaDB metadata type constraint | ChromaDB `where` clauses reject `None` values and lists; extraction pipeline produces arbitrary Python types | Sanitise all metadata to `str`/`int`/`float`/`bool` in `_sanitise_metadata()` before upsert; skip `None` filter keys in `_to_chroma_filter()` |
+| 16 | `source` vs `source_name` field mismatch | `RetrievedChunk` dataclass used `.source` but Phase E modules (compressor, CRAG, tools) referenced `.source_name` — runtime `AttributeError` | Renamed field to `source_name` in `RetrievedChunk` dataclass and updated all references in `vector_store.py` |
+| 17 | `filter_dict=None` vs `source_filter=None` | Phase D changed the backend `.query()` signature from `source_filter` to `filter_dict` but `main.py` debug endpoint and `tools.py` diagnostic still used old kwarg name | Updated both call sites to `filter_dict=None` |
+| 18 | CRAG grading token overrun | Long chunks sent to the grading LLM exceeded context windows for some models | Cap chunk to 800 chars in `crag.py` before sending to grading prompt |
+| 19 | Incremental ingestion — `get_existing_ids` not implemented | Both backends needed a new method; ChromaDB's `collection.get(ids=[...], include=[])` returns ids even for non-existent entries | Used `collection.get(ids=chunk_ids, include=[])` which returns only IDs that actually exist in the collection |
+| 20 | URL loader — non-HTML content-type error | Some URLs redirect to PDFs or JSON; `html2text` crashes on non-HTML input | Added content-type check before parsing; raise `ValueError` with clear message if not `text/html` |
+| 21 | Celery `task_always_eager` for dev mode | Without a broker configured, Celery hangs trying to connect; development environments do not always have Redis | Added `task_always_eager=True` when no broker URL is set — tasks run synchronously in-process, identical to FastAPI BackgroundTasks |
+| 22 | Celery `AsyncResult` import without running broker | Importing `AsyncResult` when Celery is in eager mode raises `NotImplementedError` on `.state` | Wrapped Celery state polling in try/except in the status endpoint; falls back to local job dict |
+| 23 | Redis `HGETALL` on large vector hash | Loading all embeddings on every semantic cache check is O(n) — fine at <500 entries but degrades at scale | Documented as known limitation; the fix at scale is Redis Vector Search (module) or a separate vector index |
+| 24 | BM25 IDF = 0 with 2-document test corpus | `BM25Okapi` IDF = log(N - n + 0.5) − log(n + 0.5); with N=2 and n=1 (term in half the docs), IDF = log(1.5) − log(1.5) = 0; all scores become 0 | Changed all 2-document test corpora to 3+ documents; search terms appear in exactly 1 of 3 docs, giving non-zero IDF |
+| 25 | `importlib.reload()` overwrites patched settings | `reload(module)` re-executes module-level code including `settings = get_settings()`, overwriting the mock | Replaced `reload()` in test with a second `with patch("...settings") as ms2:` block creating a fresh `BM25Index()` |
+| 26 | `patch("docling.document_converter.X")` raises `ModuleNotFoundError` | `patch()` on dotted paths tries to import the parent module; if not installed, import fails before patching | Mock entire `docling` subtree in `sys.modules`: `"docling"`, `"docling.document_converter"`, `"docling.datamodel"`, `"docling.datamodel.pipeline_options"` |
+| 27 | Serial-to-parallel migration broke expected call order in mocks | Initial concern: `ThreadPoolExecutor.map()` might consume `side_effect` list in a different order | Not a real bug: `map()` submits items in input order and returns results in input order; `MagicMock` side_effect lists work correctly; all tests passed without changes |
+
+---
+
+## 24. BM25 IDF = 0 with Two-Document Corpus
+
+### What happened
+Tests in `test_bm25_index.py` failed with `assert 0 >= 1` — the result list was empty. The BM25 search was returning no documents even when the query term clearly appeared in one of the two documents.
+
+### Why
+`BM25Okapi` computes IDF as:
+```
+IDF = log(N - n + 0.5) - log(n + 0.5)
+```
+where N is the total number of documents and n is the number of documents containing the term.
+
+With N=2 and n=1 (term appears in exactly 1 of 2 documents — 50% of the corpus):
+```
+IDF = log(2 - 1 + 0.5) - log(1 + 0.5) = log(1.5) - log(1.5) = 0
+```
+
+All BM25 scores become 0. The `BM25Index` normalisation code divides by the maximum score — when all scores are 0, `max_score = 0`, and the code guards against division by zero by returning empty results.
+
+### Fix
+Changed all 2-document test corpora to 3+ documents, and ensured the query terms appear in exactly 1 of 3 documents, giving a non-zero IDF:
+
+```python
+# WRONG (IDF=0 with N=2, n=1):
+index.add("c1", "The revenue was 4.2 billion dollars last year")
+index.add("c2", "The weather is sunny and warm today")
+
+# CORRECT (non-zero IDF with N=3, n=1):
+index.add("c1", "The revenue was 4.2 billion dollars last year quarterly report")
+index.add("c2", "The weather is sunny and warm today outside")
+index.add("c3", "The cooking recipe uses pasta sauce and tomatoes")
+```
+
+### Lesson
+Never use a 2-document corpus in BM25 tests unless you are specifically testing IDF=0 behaviour. The BM25Okapi formula produces zero scores when a term appears in exactly 50% of the corpus — which happens trivially with 2 documents and any term appearing in one. Use 3+ documents and verify that your search terms are in a minority.
+
+---
+
+## 25. `importlib.reload()` Overwrites Patched Settings
+
+### What happened
+A test for `BM25Index` save/load used `importlib.reload()` to simulate loading the index fresh in a second process, while patching the settings to use a temp path:
+
+```python
+with patch("src.retrieval.bm25_index.settings") as mock_settings:
+    mock_settings.bm25_index_path = pkl_path
+    import importlib
+    import src.retrieval.bm25_index as bm25_mod
+    importlib.reload(bm25_mod)
+    idx2 = bm25_mod.BM25Index()
+```
+
+The test failed: `BM25Index()` was loading from the wrong path, as if the mock wasn't applied.
+
+### Why
+`importlib.reload()` re-executes all module-level code in the target module. This includes the line:
+```python
+settings = get_settings()  # module level, runs again on reload
+```
+The `reload()` call overwrites the `bm25_index.settings` name with the real `get_settings()` return value — even though a `patch()` context manager had already patched it. The reload happens *after* the patch, so the patch is overwritten.
+
+The `with patch()` context manager patches the name at `patch()` time. The reload replaces the name. The patch no longer applies.
+
+### Fix
+Replaced `importlib.reload()` with a second `with patch()` block that creates a fresh `BM25Index()` instance directly:
+
+```python
+# Save with first index
+with patch("src.retrieval.bm25_index.settings") as ms1:
+    ms1.bm25_index_path = pkl_path
+    idx1 = BM25Index()
+    idx1.add("source1", "content one")
+    # (idx1 auto-saves on add)
+
+# Load in a fresh instance without reload
+with patch("src.retrieval.bm25_index.settings") as ms2:
+    ms2.bm25_index_path = pkl_path
+    idx2 = BM25Index()   # loads from pkl_path on __init__
+    assert len(idx2) == 1
+```
+
+A fresh `BM25Index()` calls `_load()` in `__init__`, which reads from `settings.bm25_index_path`. The second `with patch()` ensures the settings are correct without involving `reload()` at all.
+
+### Lesson
+`importlib.reload()` and `unittest.mock.patch()` interact badly. Reload re-executes module-level variable assignment, overwriting names that `patch()` had already replaced. If you need to test "what happens when this module is freshly loaded?", create a new instance of the class rather than reloading the module. Instance creation (`__init__`) re-runs the same startup logic without touching module-level bindings.
+
+---
+
+## 26. `patch("docling.X")` Raises `ModuleNotFoundError` When Docling Not Installed
+
+### What happened
+Three tests in `test_loader_tiers.py` that patched Docling's classes raised:
+```
+ModuleNotFoundError: No module named 'docling'
+```
+even though the test used `patch("docling.document_converter.DocumentConverter")`.
+
+### Why
+`unittest.mock.patch()` on a dotted name like `"docling.document_converter.DocumentConverter"` has to resolve the name. It does this by importing `docling.document_converter` first and then replacing the `DocumentConverter` attribute. If `docling` is not installed, the import itself fails — before the patch has any chance to be applied.
+
+### Fix
+Mock the entire `docling` module subtree in `sys.modules` using `patch.dict("sys.modules", {...})` before any code that imports from `docling` runs:
+
+```python
+def _mock_docling_modules(self, converter_mock=None):
+    mock_docling = MagicMock()
+    mock_dc_mod = MagicMock()
+    if converter_mock is not None:
+        mock_dc_mod.DocumentConverter = converter_mock
+    mock_pipeline = MagicMock()
+    mock_pipeline.PdfPipelineOptions = MagicMock()
+    mock_pipeline.TesseractCliOcrOptions = MagicMock()
+    return {
+        "docling": mock_docling,
+        "docling.document_converter": mock_dc_mod,
+        "docling.datamodel": MagicMock(),
+        "docling.datamodel.pipeline_options": mock_pipeline,
+    }
+
+# Usage in test:
+with patch.dict("sys.modules", self._mock_docling_modules(converter_mock=MockConverter)):
+    result = loader._tier0_docling(pdf_path)
+```
+
+When `sys.modules` already has an entry for a module name, Python's import machinery returns the cached entry without calling `importlib`. So `import docling` (triggered inside `_tier0_docling`) returns the `MagicMock()` from `sys.modules` — never touching the real `docling` package.
+
+### Lesson
+`patch()` requires the module to be importable — it imports it to resolve the name. For optional dependencies that may not be installed, always use `patch.dict("sys.modules", {...})` to inject fake modules before any code that imports them. This is the only reliable way to test code paths that guard with `try: import optional_dep except ImportError: ...` when the optional dep is not installed in the test environment.

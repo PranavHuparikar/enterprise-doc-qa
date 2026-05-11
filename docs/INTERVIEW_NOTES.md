@@ -6,12 +6,12 @@
 ## 30-Second Elevator Pitch
 
 "I built a production-grade document Q&A system using RAG and Agentic AI.
-You upload PDFs or text files, and an AI agent answers questions about them
-with cited sources. The agent uses LangGraph for orchestration, ChromaDB
-as the vector store, and runs fully locally with Ollama — zero API cost.
-The system is built with proper separation of concerns: a FastAPI backend,
-a Streamlit frontend, and a modular pipeline for ingestion, retrieval,
-and generation."
+You upload PDFs, DOCX, or text files — including scanned, handwritten, and
+multilingual Indian-language documents — and an AI agent answers questions
+about them with cited sources. The extraction pipeline has 5 tiers including
+Docling, Surya OCR, and GPT-4o Vision with handwriting routing. Translation
+uses IndicTrans2 for Indian languages. The agent uses LangGraph, the vector
+store is Pinecone or ChromaDB, and the full stack deploys on Kubernetes/EKS."
 
 ---
 
@@ -22,18 +22,46 @@ and generation."
 **Answer:**
 ```
 User uploads PDF → FastAPI receives it → IngestionPipeline runs:
-  1. DocumentLoader: reads PDF with pypdf, extracts text
-  2. DocumentChunker: splits into 512-token chunks with 128 overlap
-  3. EmbeddingModel: encodes chunks with all-MiniLM-L6-v2 (384 dims)
-  4. VectorStore: upserts embeddings + metadata into ChromaDB
+  1. DocumentLoader: 5-tier parallel extraction
+       Tier 0 — Docling (Tesseract backend, 11 Indian language packs)
+       Tier 1 — pypdf digital text
+       Tier 2 — pdfplumber tables (Markdown output)
+       Tier 3 — Surya OCR primary / Tesseract fallback (scanned pages)
+       Tier 4 — GPT-4o Vision: standard OR handwriting prompt
+     Pages extracted in parallel (ThreadPoolExecutor, max 4 workers)
+     _stitch_tables() merges cross-page table fragments
+     Language detection: Unicode script ranges → langdetect fallback
+     Translation: IndicTrans2 primary → deep-translator (Google) fallback
+
+  2. DocumentChunker: atomic-block protection → split → restore
+       Protected blocks: Markdown tables, [Vision Extract …], [Handwriting Extract …]
+       Separators: ["\n## ", "\n### ", "\n#### ", "\n\n", "\n", ". ", " ", ""]
+       512-token chunks, 128-token overlap
+       Chunks <50 chars filtered as noise
+
+  3. EmbeddingModel: encodes chunks — GPU auto-detect (CUDA → MPS → CPU)
+       Embedding cache check first: SHA-256(text) → SQLite → skip model if hit
+       Cache miss: BAAI/bge-m3 (1024-dim, multilingual, 100+ languages)
+       Batch auto-tune: 64 chunks/batch on GPU, 16 on CPU
+       Optional fp16 quantization after encode (halves storage, <1% cosine loss)
+  4. VectorStore: Pinecone (cloud) or ChromaDB (local); SHA-256 content hash for dedup
+       Parent-child mode: 128-token child chunks stored; parent text (512 tokens)
+       in metadata["parent_content"]; section + page metadata also stored
 
 User asks a question → FastAPI receives it → run_agent() called:
-  1. LangGraph initializes AgentState with the query
-  2. node_call_model: LLM decides to call retrieve_from_documents tool
-  3. ToolNode: calls VectorStore.search() → returns top-5 chunks
-  4. node_call_model again: LLM synthesizes answer from chunks
-  5. node_generate_answer: formats answer + extracts source citations
-  6. FastAPI returns: answer, sources, iteration count, timing
+  1. Input guardrails: 11 injection patterns → 400 if triggered
+  2. Semantic cache: exact hash OR cosine similarity ≥0.92 → return cached
+  3. LangGraph AgentState initialised with query
+  4. node_call_model: LLM decides tool to call
+  5. ToolNode: retrieve_from_documents (RAG) or search_web (DuckDuckGo)
+     RAG: embed query → hybrid retrieval (BM25 + dense, alpha=0.5, normalised blend)
+          → 20 candidates → cross-encoder rerank → top 5
+          Optional: metadata_filter dict scopes search before vector similarity
+          Parent-child mode: returns parent text (512 tokens) to LLM, not child
+  6. node_generate_answer: synthesise answer from chunks, cite sources
+  7. Faithfulness check (LLM-as-judge, 0.0–1.0)
+  8. Output guardrails: PII redaction (email, phone, Aadhaar, PAN)
+  9. FastAPI returns: answer, sources, faithfulness score, cache_hit, timing
 ```
 
 ---
@@ -80,16 +108,16 @@ Overlap = 128 tokens (~25% of chunk size):
   higher overlap = excessive redundancy in results
 - 25% is the commonly recommended ratio in production RAG systems
 
-### Q: Why sentence-transformers/all-MiniLM-L6-v2 for embeddings?
+### Q: Why BAAI/bge-m3 for embeddings?
 
-- 80MB model — loads in 2-3 seconds, runs on CPU in 30-50ms per batch
-- 384 dimensions — small enough for ChromaDB to be fast, large enough for quality
+- 1024-dimensional multilingual model supporting 100+ languages including all 11 Indian scripts — a single model handles Hindi, Tamil, Telugu, Malayalam, Kannada, Bengali, Marathi, Gujarati, Punjabi, Odia documents
 - Apache 2.0 license — safe for commercial use
-- Works fully offline — important for enterprise document systems (data privacy)
+- Runs fully offline — important for enterprise document systems (data privacy; no query text leaves the network)
+- Tradeoff vs. `all-MiniLM-L6-v2`: BGE-M3 is 570MB and takes 15–20s to cold-load; MiniLM is 80MB and loads in ~3s. BGE-M3 is used in CI testing with `all-MiniLM-L6-v2` as the lightweight substitute (configured via env var).
 
 For production upgrade path:
-- `BAAI/bge-m3`: multilingual, state-of-the-art open source
-- `text-embedding-3-small` (OpenAI): best quality, requires API key + cost
+- `text-embedding-3-small` (OpenAI): best raw quality, requires API key + $0.00013/query
+- BGE-M3 on GPU: drops embedding from 500ms → ~20ms per batch
 
 ### Q: Why FastAPI over Flask?
 
@@ -235,10 +263,142 @@ Adding the iteration counter and routing guard fixed this.
 
 | Parameter | Value | Why |
 |-----------|-------|-----|
-| Chunk size | 512 tokens | ~350 words, enough context |
+| Chunk size (parent) | 512 tokens | ~350 words, enough context returned to LLM |
+| Child chunk size | 128 tokens (when parent-child enabled) | Small embeddings for precise retrieval |
 | Chunk overlap | 128 tokens | 25% — prevents boundary loss |
 | Top-k retrieval | 5 chunks | Balance context vs prompt size |
-| Score threshold | 0.3 | Filter irrelevant chunks |
+| Reranker candidate k | 20 | Bi-encoder retrieves 20; cross-encoder reranks to 5 |
+| Score threshold | 0.15 | Lowered from 0.3 — Vision/OCR chunks score ~0.18–0.25 |
 | Max iterations | 5 | Prevent infinite agent loops |
-| Embedding dims | 384 | all-MiniLM-L6-v2 |
+| Embedding dims | 1024 | BAAI/bge-m3 — multilingual, 100+ languages |
+| Embedding retrieval | BM25 + dense | Hybrid: exact token matching + semantic similarity |
+| Hybrid merge | RRF (k=60) | Reciprocal Rank Fusion — rank-based, immune to score scale |
 | LLM temperature | 0.1 | Low = factual, deterministic |
+| Max Vision pages | 20 | Cost cap per document |
+| OCR chars threshold | 100 | Pages with fewer chars → Tier 3 OCR |
+| Cache similarity | 0.92 | Cosine threshold for semantic cache hit |
+| Conversation window | 5 turns | Rolling Q&A history injected into system prompt |
+| CRAG threshold | 0.5 | Chunks below this relevance grade are dropped |
+| Online eval sample | 5% | Fraction of live queries evaluated with RAGAS |
+
+---
+
+## Phase E: Query Pipeline Q&A
+
+### Q: What is step-back prompting and why does it help?
+
+Generate an abstract, higher-level version of the query first. Retrieve for BOTH the original query and the abstract version. Merge results.
+
+Example:
+- Original: "What was the gross margin in Q3 FY2024?"
+- Step-back: "What financial performance metrics are reported quarterly?"
+
+The original retrieves the specific data row. The step-back retrieves the methodology section and section headers that contain context for interpreting the number. Together, the LLM can give a richer, more accurate answer.
+
+Paper: Zheng et al. 2023 (DeepMind) — "Take a Step Back: Evoking Reasoning via Abstraction"
+
+Cost: one extra LLM call + one extra vector search (~300ms).
+
+### Q: How does conversational memory work in the agent?
+
+session_id is passed with every query. The `ConversationMemory` class (in-memory dict, thread-safe) stores a rolling deque of (question, answer) pairs per session. On each query, the history is formatted and injected into the system prompt before the LLM call.
+
+The LLM sees:
+```
+Previous conversation:
+Q: What is the revenue for FY2023?
+A: ₹4,200 crore (Source 1: annual_report.pdf | p.18)
+
+Q: How does that compare to FY2022?
+```
+...and can resolve the reference correctly.
+
+Window size = 5 by default (configurable). Larger windows = more context, higher token cost.
+
+### Q: What is CRAG and when does it trigger web search?
+
+CRAG = Corrective RAG. After retrieval, grade each chunk:
+- relevant: chunk directly answers or strongly supports the query
+- ambiguous: partial overlap
+- irrelevant: unrelated — dropped entirely
+
+If fewer than `min_relevant_chunks` (default: 1) chunks survive, return `needs_web_search=True` → the agent calls `search_web` instead of generating from empty context.
+
+CRAG prevents hallucination from off-topic chunks. Without it, the LLM sometimes ignores irrelevant chunks and sometimes hallucinates from them — unpredictable. With CRAG, the filtering is explicit and logged.
+
+### Q: Why switch from alpha-blend to RRF for hybrid merge?
+
+Alpha-blend: `score = α × dense + (1-α) × BM25`
+Problem: dense scores are cosine similarities [0,1]; BM25 raw scores have no upper bound. Normalisation helps but introduces artifacts.
+
+RRF: `score(d) = Σ 1/(k + rank(d))` — only rank positions matter, not raw scores.
+- Chunk ranked #1 by dense + #3 by BM25 → high RRF score
+- Chunk ranked #1 by BM25 but not in dense results → moderate score
+- No calibration needed between score systems
+
+k=60 is the standard constant from Cormack 2009 and works well empirically.
+
+### Q: How does incremental ingestion work?
+
+Before embedding, call `backend.get_existing_ids(chunk_ids)` → returns chunk_ids already in the store. Filter to only net-new chunk_ids. Only those go through the embedding model and upsert.
+
+Chunk IDs are deterministic: SHA-256(source_name + chunk_index). The same content at the same position always gets the same ID. Modified content → different text → different chunk_id → triggers re-embed. Unchanged content → same ID → skipped.
+
+Combined with the embedding cache (SHA-256 content hash → SQLite), even when re-embedding is triggered, identical chunks reuse cached vectors.
+
+### Q: How does URL ingestion work?
+
+`POST /ingest/url` accepts a URL. The server calls `load_url()` which:
+1. Fetches the page with requests (30s timeout)
+2. Strips noise with BeautifulSoup: `<script>`, `<nav>`, `<footer>`, `<aside>` removed
+3. Extracts main content: prefers `<main>` > `<article>` > `<body>`
+4. Converts to Markdown with html2text (preserves `#` headings, tables, links)
+5. Returns RawDocument → standard chunking → embedding → storage pipeline
+
+The rest of the pipeline is completely unaware it came from a URL vs a PDF.
+
+### Q: What is online RAGAS evaluation?
+
+5% of live queries (configurable via `online_eval_sample_rate`) are sampled asynchronously in a background thread. For each sample, faithfulness + answer_relevance is computed and written to the audit log.
+
+- No latency impact on the request path (background executor)
+- Results visible at `/audit/recent` with `[RAGAS_SAMPLE]` tag
+- Catches quality degradation from model updates or data drift without needing a manual eval run
+
+---
+
+## Phase F: Production Observability — Key Interview Notes
+
+### Q: Walk me through your monitoring setup.
+
+Three-layer: Prometheus collects metrics (pull-based scrape of `/metrics` every 15s), Grafana visualises them (12-panel dashboard, auto-provisioned), Prometheus Alertmanager sends alerts (10 PromQL rules). Additionally, every LLM call is traced in LangSmith or Langfuse — tagged by session_id so multi-turn conversations are grouped.
+
+Key metric to cite: `docqa_query_duration_seconds` p95 latency. In our load tests, p95 was ~4s with caching disabled, ~800ms with 40% cache hit rate.
+
+### Q: Why did you add Celery?
+
+FastAPI BackgroundTasks runs ingestion in the API process. If the pod crashes mid-way through a 200-page PDF (Vision OCR takes 10+ min), the job disappears — no record, no retry, no alert. Celery writes the task to Redis first. Pod crash → task stays in queue → another worker picks it up. Three retries with 30-second backoff on transient errors. All task states visible in Flower.
+
+Concretely: `/ingest/async` used to return `{"job_id": ..., "status": "pending"}` and the job lived only in an in-memory dict (`_ingest_jobs`). Now the dict is still there for fast status responses, but the actual work is in Redis, and `/ingest/status` enriches the response with live Celery task state.
+
+### Q: How does Redis fit into your architecture?
+
+Redis serves three roles with one instance (separated by key prefix):
+
+| Role | Key prefix | Pattern |
+|------|------------|---------|
+| Conversation memory | `docqa:session:<id>` | Redis list, LPUSH/LTRIM/EXPIRE |
+| Semantic cache | `docqa:cache:exact:<hash>` | SETEX with TTL |
+| Embedding index | `docqa:cache:vectors` | Redis hash, all embeddings for cosine scan |
+| Celery broker | (Celery internal) | List-based queue |
+
+Both memory and cache degrade gracefully when Redis is down — the system continues operating without session continuity or caching.
+
+### Q: What is your Prometheus scrape target?
+
+`api:8000/metrics` — the FastAPI `/metrics` endpoint returns Prometheus text format. The endpoint updates point-in-time gauges (vector store size, cache entry count) on every scrape, then calls `prometheus_client.generate_latest()`. Scrape interval: 15s. The Prometheus config is in `monitoring/prometheus/prometheus.yml` and is mounted into the Prometheus container via Docker Compose volume.
+
+### Q: Name one alert that would wake you up at 2am.
+
+`DocQAHighErrorRate`: `rate(docqa_http_requests_total{status_code=~"5.."}[5m]) / rate(docqa_http_requests_total[5m]) > 0.20` — if more than 20% of requests are 5xx for 2 minutes, that is a critical production incident. Likely cause: LLM API is down or rate-limited, ChromaDB connection dropped, or an unhandled exception in the query path.
+

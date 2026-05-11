@@ -8,10 +8,22 @@ This means the test suite completes in ~5 seconds, runs cleanly
 in CI with no credentials, and never spends money on OpenAI."
 """
 
+import os
 import pytest
 from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
+from dotenv import load_dotenv
 
+load_dotenv()  # load .env so OPENAI_API_KEY and LLM_PROVIDER are visible to tests
+
+# Disable LangSmith tracing — background threads cause access violations on Windows.
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+# Disable HuggingFace tokenizer parallelism — spawns forked processes that crash on Windows.
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# Disable tqdm monitor thread — another background thread that can segfault under pytest.
+os.environ.setdefault("TQDM_DISABLE", "1")
+
+import src.api.main  # ensure module is in sys.modules before any patch() resolves it
 from src.retrieval.vector_store import RetrievedChunk
 
 
@@ -20,21 +32,21 @@ from src.retrieval.vector_store import RetrievedChunk
 SAMPLE_CHUNKS = [
     RetrievedChunk(
         content="Total revenue for FY2024 was ₹42 crore, up 18% YoY.",
-        source="annual_report_2024.pdf",
+        source_name="annual_report_2024.pdf",
         chunk_index=0,
         score=0.87,
         metadata={"source": "annual_report_2024.pdf"},
     ),
     RetrievedChunk(
         content="Operating expenses increased by 12% due to headcount growth.",
-        source="annual_report_2024.pdf",
+        source_name="annual_report_2024.pdf",
         chunk_index=1,
         score=0.79,
         metadata={"source": "annual_report_2024.pdf"},
     ),
     RetrievedChunk(
         content="The company has no outstanding debt as of March 2024.",
-        source="annual_report_2024.pdf",
+        source_name="annual_report_2024.pdf",
         chunk_index=2,
         score=0.71,
         metadata={"source": "annual_report_2024.pdf"},
@@ -68,7 +80,7 @@ def api_client():
         "cache_hit": False,
         "warnings": [],
         "chunk_scores": [
-            {"source": "annual_report_2024.pdf", "bi_score": 0.87,
+            {"source_name": "annual_report_2024.pdf", "bi_score": 0.87,
              "cross_score": 0.91, "final_score": 0.897, "content_preview": "Total revenue..."},
         ],
         "faithfulness_score": 0.92,
@@ -76,7 +88,7 @@ def api_client():
     }
 
     with (
-        patch("src.improvements.enhanced_graph.run_enhanced_agent", return_value=mock_agent_result),
+        patch("src.api.main.run_enhanced_agent", return_value=mock_agent_result),
         patch("src.api.main.vector_store") as mock_vs,
         patch("src.api.main.pipeline") as mock_pipeline,
     ):
@@ -128,7 +140,7 @@ def api_client_with_key():
     mock_auth_settings.api_key = TEST_KEY
 
     with (
-        patch("src.improvements.enhanced_graph.run_enhanced_agent", return_value=mock_agent_result),
+        patch("src.api.main.run_enhanced_agent", return_value=mock_agent_result),
         patch("src.api.main.vector_store") as mock_vs,
         patch("src.api.main.pipeline"),
         patch.object(auth_module, "settings", mock_auth_settings),

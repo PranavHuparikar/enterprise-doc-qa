@@ -10,12 +10,12 @@ But user queries are often:
   - Multi-part: "compare A and B and also summarize C"
   - Using different vocabulary than the documents
 
-This module implements 3 query-side improvements that each
+This module implements 4 query-side improvements that each
 independently improve retrieval recall by 15-40%.
 
 INTERVIEW IMPACT STATEMENT:
 "Naive RAG retrieves based on the raw query embedding.
-I implemented three query optimization techniques that
+I implemented four query optimization techniques that
 significantly improved recall — the system now correctly
 answers questions that it completely missed before."
 ═══════════════════════════════════════════════════════════════════
@@ -59,6 +59,21 @@ might not strongly match any single document chunk.
 Solution: Break the query into atomic sub-questions, retrieve for
 each independently, then merge results. The LLM synthesizes a
 final answer that addresses all parts.
+
+TECHNIQUE 4: Step-Back Prompting
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Problem: Very specific queries may miss context that only exists at
+a higher conceptual level in the document. A question about a specific
+number ("What was Q3 gross margin?") may not match the section heading
+"Financial Performance" that contains the answer.
+
+Solution: Generate an abstract, higher-level version of the query
+("What financial metrics are reported in quarterly results?"), retrieve
+for BOTH original + abstract, merge results. The abstract query bridges
+the vocabulary gap between specific questions and general document structure.
+
+Paper: Zheng et al., 2023 "Take a Step Back: Evoking Reasoning via
+Abstraction in Large Language Models" (DeepMind)
 """
 
 import json
@@ -331,6 +346,82 @@ def decompose_and_retrieve(
     return unique, sub_questions
 
 
+# ── TECHNIQUE 4: Step-Back Prompting ─────────────────────────────────────────
+
+STEP_BACK_PROMPT = ChatPromptTemplate.from_template("""
+You are an expert at reformulating questions to be more abstract and general.
+Given a specific question, generate a broader, higher-level question that
+captures the general topic or principle needed to answer the original question.
+
+The step-back question should:
+- Be more general than the original (zoom out one level)
+- Cover the conceptual category that contains the original question
+- Use broader terminology likely to appear in document headings or summaries
+
+Output ONLY the step-back question. No explanation.
+
+Original question: {question}
+
+Step-back question:
+""")
+
+
+def step_back_retrieve(
+    query: str,
+    vector_store: VectorStore,
+    top_k: Optional[int] = None,
+) -> list[RetrievedChunk]:
+    """
+    Step-Back: retrieve for both the original query and an abstract version.
+
+    INTERVIEW: Real-world example where this wins:
+    Original: "What was the gross margin percentage in Q3 FY2024?"
+    Step-back: "What financial performance metrics are reported quarterly?"
+
+    The original retrieves the specific numbers row.
+    The step-back retrieves the section header and methodology paragraph.
+    Together, the LLM has the metric AND the context for interpreting it.
+
+    Cost: one extra LLM call (step-back generation) + one extra vector search.
+    Latency budget: ~300ms extra. Disable when p50 latency matters more than recall.
+    """
+    logger.info(f"[StepBack] Generating abstract query for: '{query[:60]}'")
+
+    llm = _get_llm()
+    chain = STEP_BACK_PROMPT | llm | StrOutputParser()
+
+    try:
+        abstract_query = chain.invoke({"question": query}).strip()
+        logger.info(f"[StepBack] Abstract query: '{abstract_query[:80]}'")
+    except Exception as e:
+        logger.warning(f"[StepBack] Failed to generate step-back query: {e}. Using original only.")
+        return vector_store.search(query=query, top_k=top_k or settings.retrieval_top_k)
+
+    k = top_k or settings.retrieval_top_k
+    k_each = max(k, 3)
+
+    # Retrieve for original query
+    original_chunks = vector_store.search(query=query, top_k=k_each)
+    # Retrieve for abstract query
+    abstract_chunks = vector_store.search(query=abstract_query, top_k=k_each)
+
+    # Merge: original results first (more specific = higher priority)
+    seen = set()
+    merged: list[RetrievedChunk] = []
+    for chunk in original_chunks + abstract_chunks:
+        key = chunk.content[:100]
+        if key not in seen:
+            seen.add(key)
+            merged.append(chunk)
+
+    merged.sort(key=lambda c: c.score, reverse=True)
+    logger.info(
+        f"[StepBack] original={len(original_chunks)} + abstract={len(abstract_chunks)} "
+        f"→ {len(merged)} unique, returning top {k}"
+    )
+    return merged[:k]
+
+
 # ── Combined: Adaptive Query Strategy ────────────────────────────────────────
 
 CLASSIFY_PROMPT = ChatPromptTemplate.from_template("""
@@ -340,6 +431,7 @@ Categories:
 - "simple": Single, direct factual lookup (e.g., "What is X?")
 - "complex": Multi-part question requiring several topics
 - "vague": Short or ambiguous query needing expansion
+- "specific": Very precise question about a concrete detail or number
 
 Query: {query}
 
@@ -357,14 +449,13 @@ def adaptive_retrieve(
     INTERVIEW: This is the production-grade approach.
     Don't blindly apply HyDE or multi-query to every request —
     that adds 1-2 extra LLM calls of latency. Classify first,
-    then apply the right strategy. Simple queries get fast
-    standard retrieval. Complex queries get decomposition.
-    Vague queries get HyDE or multi-query expansion.
+    then apply the right strategy.
 
     Strategy selection:
-    - simple  → standard retrieval (fast, no extra LLM call)
-    - vague   → HyDE (one extra LLM call, much better recall)
-    - complex → decompose (one extra LLM call, covers all parts)
+    - simple   → standard retrieval (fast, no extra LLM call)
+    - vague    → HyDE (one extra LLM call, much better recall)
+    - complex  → decompose (one extra LLM call, covers all parts)
+    - specific → step-back (one extra LLM call, bridges vocabulary gap)
     """
     logger.info(f"[Adaptive] Classifying query: '{query[:60]}'")
 
@@ -373,11 +464,12 @@ def adaptive_retrieve(
 
     try:
         category = chain.invoke({"query": query}).strip().lower()
-        # Normalize to known categories
         if "complex" in category:
             category = "complex"
         elif "vague" in category:
             category = "vague"
+        elif "specific" in category:
+            category = "specific"
         else:
             category = "simple"
     except Exception as e:
@@ -394,7 +486,11 @@ def adaptive_retrieve(
         logger.info("[Adaptive] → HyDE retrieval")
         return hyde_retrieve(query=query, vector_store=vector_store)
 
-    else:  # complex
+    elif category == "complex":
         logger.info("[Adaptive] → Decomposition retrieval")
         chunks, _ = decompose_and_retrieve(query=query, vector_store=vector_store)
         return chunks
+
+    else:  # specific
+        logger.info("[Adaptive] → Step-back retrieval")
+        return step_back_retrieve(query=query, vector_store=vector_store)

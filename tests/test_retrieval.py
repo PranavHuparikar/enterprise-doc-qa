@@ -34,9 +34,15 @@ def _force_chroma_backend(monkeypatch):
     mock_settings.vector_store_type = "chroma"
     mock_settings.chroma_collection_name = real.chroma_collection_name
     mock_settings.chroma_persist_dir = real.chroma_persist_dir
-    mock_settings.retrieval_score_threshold = real.retrieval_score_threshold
+    mock_settings.retrieval_score_threshold = 0.0   # accept all results in unit tests
     mock_settings.retrieval_top_k = real.retrieval_top_k
     mock_settings.embedding_model = real.embedding_model
+    mock_settings.reranker_candidate_k = int(real.reranker_candidate_k)
+    mock_settings.enable_hybrid_search = False       # dense-only; avoids real BM25 on-disk
+    mock_settings.use_rrf = False
+    mock_settings.rrf_k = 60
+    mock_settings.hybrid_alpha = 0.5
+    mock_settings.enable_incremental_ingestion = False
     monkeypatch.setattr(_vs_module, "settings", mock_settings)
 
 
@@ -93,9 +99,9 @@ def mock_chroma_collection():
         ]],
         "metadatas": [[
             {"source": "ml_guide.pdf", "chunk_index": 0, "total_chunks": 3,
-             "file_type": "pdf", "chunk_id": "ml_guide_pdf_chunk_0000"},
+             "file_type": "pdf", "chunk_id": "ml_guide_pdf_0"},
             {"source": "ml_guide.pdf", "chunk_index": 1, "total_chunks": 3,
-             "file_type": "pdf", "chunk_id": "ml_guide_pdf_chunk_0001"},
+             "file_type": "pdf", "chunk_id": "ml_guide_pdf_1"},
         ]],
         "distances": [[0.1, 0.3]],  # Cosine distances (0=identical)
     }
@@ -183,7 +189,7 @@ class TestVectorStore:
         assert len(results) > 0
         assert all(isinstance(r, RetrievedChunk) for r in results)
         assert all(0 <= r.score <= 1 for r in results)
-        assert all(r.source == "ml_guide.pdf" for r in results)
+        assert all(r.source_name == "ml_guide.pdf" for r in results)
 
     @patch("src.retrieval.vector_store.get_embedding_model")
     @patch("src.retrieval.vector_store.chromadb.PersistentClient")
@@ -229,7 +235,8 @@ class TestVectorStore:
         mock_chroma_collection.query.return_value = {
             "documents": [["identical content"]],
             "metadatas": [[{"source": "test.pdf", "chunk_index": 0,
-                           "total_chunks": 1, "file_type": "pdf"}]],
+                           "total_chunks": 1, "file_type": "pdf",
+                           "chunk_id": "test_pdf_chunk_0000"}]],
             "distances": [[0.0]],  # Perfect match
         }
         mock_chroma_client.return_value.get_or_create_collection.return_value = (
@@ -240,7 +247,8 @@ class TestVectorStore:
         results = store.search("test query")
 
         assert len(results) == 1
-        assert results[0].score == 1.0  # 1 - (0.0/2) = 1.0
+        # alpha_merge(alpha=0.5): 0.5 * dense(1.0) + 0.5 * bm25(0.0) = 0.5
+        assert results[0].score == 0.5
 
     @patch("src.retrieval.vector_store.get_embedding_model")
     @patch("src.retrieval.vector_store.chromadb.PersistentClient")

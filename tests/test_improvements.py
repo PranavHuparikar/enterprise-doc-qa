@@ -27,21 +27,21 @@ def sample_chunks() -> list[RetrievedChunk]:
     return [
         RetrievedChunk(
             content="Machine learning is used in fraud detection and image recognition.",
-            source="ml_overview.pdf",
+            source_name="ml_overview.pdf",
             chunk_index=0,
             score=0.82,
             metadata={"source": "ml_overview.pdf"},
         ),
         RetrievedChunk(
             content="Deep learning models require large amounts of training data.",
-            source="dl_guide.pdf",
+            source_name="dl_guide.pdf",
             chunk_index=1,
             score=0.75,
             metadata={"source": "dl_guide.pdf"},
         ),
         RetrievedChunk(
             content="The company was founded in 2010 by John Smith.",
-            source="company_history.pdf",
+            source_name="company_history.pdf",
             chunk_index=0,
             score=0.45,
             metadata={"source": "company_history.pdf"},
@@ -150,12 +150,12 @@ class TestOutputGuardrails:
         assert "ABCDE1234F" not in cleaned
 
     def test_low_confidence_scores_warn(self):
-        """Low retrieval scores should trigger a warning."""
+        """Low retrieval scores (below 2× RETRIEVAL_SCORE_THRESHOLD) should trigger a warning."""
+        from src.core.config import get_settings
+        threshold = get_settings().retrieval_score_threshold * 2.0
+        low_scores = [threshold * 0.3, threshold * 0.4, threshold * 0.2]
         answer = "Some answer."
-        _, checks = self.guard.process_output(
-            answer,
-            retrieval_scores=[0.2, 0.15, 0.18],  # All below 0.4 threshold
-        )
+        _, checks = self.guard.process_output(answer, retrieval_scores=low_scores)
 
         warnings = [c for c in checks if c.result == GuardrailResult.WARN
                     and c.check_name == "low_confidence"]

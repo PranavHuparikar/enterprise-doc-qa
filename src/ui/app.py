@@ -96,20 +96,31 @@ def poll_ingest_status(job_id: str) -> dict:
     return r.json()
 
 
-def query_agent(query: str, pipeline_opts: dict) -> dict:
+def ingest_url(url: str) -> dict:
+    r = requests.post(
+        f"{API_URL}/ingest/url",
+        json={"url": url},
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def query_agent(query: str, pipeline_opts: dict, session_id: str | None = None) -> dict:
     r = requests.post(
         f"{API_URL}/query",
-        json={"query": query, "pipeline": pipeline_opts},
+        json={"query": query, "pipeline": pipeline_opts, "session_id": session_id or None},
         timeout=180,
     )
     r.raise_for_status()
     return r.json()
 
 
-def query_agent_stream(query: str, pipeline_opts: dict, placeholder):
+def query_agent_stream(query: str, pipeline_opts: dict, placeholder, session_id: str | None = None):
     """
     Stream tokens into placeholder. Returns (answer, sources, iterations, metadata).
-    metadata dict contains: cache_hit, faithfulness_score, warnings, chunk_scores.
+    metadata dict contains: cache_hit, faithfulness_score, warnings, chunk_scores,
+    session_id, query_type.
     """
     accumulated = ""
     sources: list[str] = []
@@ -118,7 +129,7 @@ def query_agent_stream(query: str, pipeline_opts: dict, placeholder):
 
     with requests.post(
         f"{API_URL}/query/stream",
-        json={"query": query, "pipeline": pipeline_opts},
+        json={"query": query, "pipeline": pipeline_opts, "session_id": session_id or None},
         stream=True,
         timeout=180,
     ) as resp:
@@ -148,6 +159,8 @@ def query_agent_stream(query: str, pipeline_opts: dict, placeholder):
                     "faithfulness_score": event.get("faithfulness_score", -1.0),
                     "warnings": event.get("warnings", []),
                     "chunk_scores": event.get("chunk_scores", []),
+                    "session_id": event.get("session_id", ""),
+                    "query_type": event.get("query_type", ""),
                 }
             elif etype == "done":
                 placeholder.markdown(accumulated)
@@ -274,6 +287,7 @@ defaults = {
     "eval_dataset": None,
     "eval_results": None,
     "bg_jobs": {},          # job_id → {filename, status, chunks_stored}
+    "session_id": None,     # persists across turns for conversational memory
     # Pipeline controls
     "pipe_reranking": True,
     "pipe_reranker_type": "cross_encoder",
@@ -295,6 +309,7 @@ def _get_pipeline_opts() -> dict:
         "enable_query_optimization": st.session_state.pipe_query_opt,
         "query_strategy": st.session_state.pipe_query_strategy,
         "enable_guardrails": st.session_state.pipe_guardrails,
+        "enable_contextual_compression": st.session_state.get("pipe_compression", False),
     }
 
 
@@ -382,6 +397,15 @@ with st.sidebar:
             ),
         )
 
+    st.session_state.pipe_compression = st.toggle(
+        "Contextual compression",
+        value=st.session_state.get("pipe_compression", False),
+        help=(
+            "After retrieval, use LLM to extract only the relevant excerpt from each chunk.\n"
+            "Reduces context noise at the cost of ~200ms extra latency."
+        ),
+    )
+
     st.markdown("**Safety & Cache**")
     st.session_state.pipe_guardrails = st.toggle(
         "Guardrails",
@@ -443,10 +467,36 @@ with st.sidebar:
                 except Exception as e:
                     st.error(f"❌ {uf.name}: {e}")
 
-    # Background job status
+    # ── URL ingestion ─────────────────────────────────────────────────────────
+    st.markdown("**Or ingest from URL:**")
+    url_input = st.text_input(
+        "Web page URL",
+        placeholder="https://example.com/article",
+        label_visibility="collapsed",
+    )
+    if url_input and st.button("🌐 Ingest URL", type="secondary"):
+        with st.spinner(f"Fetching {url_input[:60]}…"):
+            try:
+                result = ingest_url(url_input)
+                if result["success"]:
+                    st.success(f"✅ {result['file_name']} — {result['chunks_stored']} chunks")
+                else:
+                    st.error(f"❌ {result.get('error', 'Unknown error')}")
+            except requests.exceptions.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.response.json().get("detail", "")
+                except Exception:
+                    pass
+                st.error(f"❌ {detail or e}")
+            except Exception as e:
+                st.error(f"❌ {e}")
+
+    # Background job status — auto-polls while jobs are in flight
     if st.session_state.bg_jobs:
         st.markdown("**Background jobs:**")
         completed_jobs = []
+        still_running = False
         for job_id, job_info in list(st.session_state.bg_jobs.items()):
             try:
                 status_data = poll_ingest_status(job_id)
@@ -462,12 +512,18 @@ with st.sidebar:
                 elif status == "running":
                     elapsed = status_data.get("elapsed_seconds", 0)
                     st.info(f"⚙️ {fname}: processing… ({elapsed:.0f}s)")
+                    still_running = True
                 else:
                     st.caption(f"⏳ {fname}: pending")
+                    still_running = True
             except Exception:
                 pass
         for jid in completed_jobs:
             del st.session_state.bg_jobs[jid]
+        # Keep polling until all jobs finish
+        if still_running:
+            time.sleep(2)
+            st.rerun()
 
     st.divider()
 
@@ -626,10 +682,14 @@ with tab_chat:
                     token_placeholder = st.empty()
                     try:
                         answer, resp_sources, iterations, meta_out = query_agent_stream(
-                            query, pipeline_opts, token_placeholder
+                            query, pipeline_opts, token_placeholder,
+                            session_id=st.session_state.session_id,
                         )
                         elapsed_ms = (time.time() - start) * 1000
                         streamed = True
+                        # Persist session_id for follow-up questions
+                        if meta_out.get("session_id"):
+                            st.session_state.session_id = meta_out["session_id"]
                     except requests.exceptions.Timeout:
                         st.error("Request timed out.")
                         st.stop()
@@ -639,7 +699,10 @@ with tab_chat:
                 else:
                     with st.spinner("🤔 Thinking…"):
                         try:
-                            result = query_agent(query, pipeline_opts)
+                            result = query_agent(
+                                query, pipeline_opts,
+                                session_id=st.session_state.session_id,
+                            )
                             elapsed_ms = (time.time() - start) * 1000
                             answer = result["answer"]
                             resp_sources = result.get("sources", [])
@@ -651,7 +714,12 @@ with tab_chat:
                                 "faithfulness_score": result.get("faithfulness_score", -1.0),
                                 "warnings": result.get("warnings", []),
                                 "chunk_scores": result.get("chunk_scores", []),
+                                "session_id": result.get("session_id", ""),
+                                "query_type": result.get("query_type", ""),
                             }
+                            # Persist session_id for follow-up questions
+                            if result.get("session_id"):
+                                st.session_state.session_id = result["session_id"]
                             st.markdown(answer)
                         except requests.exceptions.Timeout:
                             st.error("Request timed out.")
@@ -682,13 +750,20 @@ with tab_chat:
                 for w in meta_out.get("warnings", []):
                     st.warning(f"⚠ Guardrail: {w}")
 
-                # Cache hit badge
+                # Cache hit badge + query type badge
+                badge_row = ""
                 if meta_out.get("cache_hit"):
                     age = meta_out.get("cache_age_minutes", 0)
-                    st.markdown(
-                        f'<span class="badge-cache">⚡ Cache Hit ({age:.0f}m ago)</span>',
-                        unsafe_allow_html=True,
+                    badge_row += f'<span class="badge-cache">⚡ Cache Hit ({age:.0f}m ago)</span>&nbsp;'
+                qtype = meta_out.get("query_type", "")
+                if qtype:
+                    badge_row += (
+                        f'<span style="display:inline-block;background:#e8e8f0;color:#333;'
+                        f'padding:2px 8px;border-radius:6px;font-size:0.75rem;font-weight:600;">'
+                        f'🏷 {qtype}</span>'
                     )
+                if badge_row:
+                    st.markdown(badge_row, unsafe_allow_html=True)
 
                 # Metadata row
                 cols = st.columns(5)
@@ -742,9 +817,16 @@ with tab_chat:
 
     # Clear chat
     if st.session_state.chat_history:
-        if st.button("🗑️ Clear Chat", type="secondary"):
-            st.session_state.chat_history = []
-            st.rerun()
+        col_clear, col_sid = st.columns([2, 3])
+        with col_clear:
+            if st.button("🗑️ Clear Chat", type="secondary"):
+                st.session_state.chat_history = []
+                st.session_state.session_id = None  # start fresh conversation
+                st.rerun()
+        with col_sid:
+            if st.session_state.session_id:
+                sid_short = st.session_state.session_id[:8]
+                st.caption(f"🔗 Session: `{sid_short}…`")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

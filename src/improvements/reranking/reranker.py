@@ -103,13 +103,15 @@ class CrossEncoderReranker:
         logger.info(f"CrossEncoderReranker configured: {model_name}, top_n={top_n}")
 
     def _load_model(self):
-        """Lazy-load the cross-encoder model."""
+        """Lazy-load the cross-encoder model on the best available device."""
         if self._model is None:
             logger.info(f"Loading cross-encoder model: {self.model_name}")
             try:
+                import torch
                 from sentence_transformers import CrossEncoder
-                self._model = CrossEncoder(self.model_name)
-                logger.info("Cross-encoder model loaded")
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                self._model = CrossEncoder(self.model_name, device=device)
+                logger.info(f"Cross-encoder model loaded on {device}")
             except ImportError:
                 raise ImportError(
                     "sentence-transformers required. "
@@ -164,7 +166,7 @@ class CrossEncoderReranker:
         ranked = [
             RankedChunk(
                 content=chunk.content,
-                source=chunk.source,
+                source=chunk.source_name,
                 chunk_index=chunk.chunk_index,
                 bi_encoder_score=chunk.score,
                 cross_encoder_score=float(score),
@@ -254,27 +256,28 @@ Relevance score (0.0 to 1.0):"""
             | StrOutputParser()
         )
 
-        ranked = []
-        for chunk in chunks:
+        def _score_chunk(chunk: RetrievedChunk) -> RankedChunk:
             try:
                 score_str = chain.invoke({
                     "query": query,
                     "passage": chunk.content[:500],
                 }).strip()
-                # Parse float from LLM output
                 score = float(score_str.split()[0])
-                score = max(0.0, min(1.0, score))  # Clamp to [0, 1]
+                score = max(0.0, min(1.0, score))
             except Exception:
-                score = chunk.score  # Fallback to bi-encoder score
-
-            ranked.append(RankedChunk(
+                score = chunk.score
+            return RankedChunk(
                 content=chunk.content,
-                source=chunk.source,
+                source=chunk.source_name,
                 chunk_index=chunk.chunk_index,
                 bi_encoder_score=chunk.score,
                 cross_encoder_score=score,
                 metadata=chunk.metadata,
-            ))
+            )
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(len(chunks), 8)) as ex:
+            ranked = list(ex.map(_score_chunk, chunks))
 
         ranked.sort(key=lambda r: r.cross_encoder_score, reverse=True)
         n = top_n or self.top_n

@@ -139,10 +139,20 @@ class Settings(BaseSettings):
     # WARNING: changing this requires re-ingesting all documents —
     # vectors produced by different models are incompatible.
     embedding_model: str = "BAAI/bge-m3"
-    embedding_device: str = "cpu"
-    # Batch size: BGE-M3 is heavier than MiniLM, so 16 avoids OOM on CPU.
-    # Increase to 32+ if running on GPU.
-    embedding_batch_size: int = 16
+    # "auto" → detects CUDA > MPS > CPU at startup and picks the right device.
+    # Override with "cpu", "cuda", or "mps" to force a specific device.
+    embedding_device: str = "auto"
+    # Batch size: set to 0 for auto-tune (GPU → 64, CPU → 16).
+    # Override when you know your VRAM / RAM budget.
+    embedding_batch_size: int = 0
+    # Store embeddings as float16 instead of float32.
+    # Halves storage and network transfer with <1% cosine similarity loss.
+    # Re-ingestion required when toggling (stored vectors change precision).
+    use_fp16_embeddings: bool = False
+    # SQLite cache mapping content_hash → embedding vector.
+    # Skips re-embedding identical chunks on re-ingest.
+    enable_embedding_cache: bool = True
+    embedding_cache_path: Path = Path("./data/embedding_cache.db")
 
     # ── Vector Store ──────────────────────────────────────────────
     # "pinecone" → cloud, free tier, production-grade (default)
@@ -165,6 +175,12 @@ class Settings(BaseSettings):
     # ── Chunking ──────────────────────────────────────────────────
     chunk_size: int = 512
     chunk_overlap: int = 128
+    # Parent-child chunking: embed small child chunks (precise retrieval),
+    # but return the parent chunk text to the LLM (richer context).
+    # Disabled by default — enabling requires full re-ingestion because the
+    # stored embeddings change from 512-token parents to 128-token children.
+    enable_parent_child_chunking: bool = False
+    child_chunk_size: int = 128
 
     # ── Retrieval ─────────────────────────────────────────────────
     retrieval_top_k: int = 5
@@ -220,6 +236,20 @@ class Settings(BaseSettings):
     # assumed garbled (wrong font encoding) → OCR.
     ocr_garbled_threshold: float = 0.30
 
+    # Maximum number of pages per document that may call GPT-4o Vision.
+    # Caps cost on large scanned PDFs (e.g. 200-page annual reports).
+    # Override via MAX_VISION_PAGES env var.
+    max_vision_pages: int = 20
+
+    # ── Hybrid Search (BM25 + dense) ─────────────────────────────
+    # Combines BM25 keyword scoring with dense vector similarity.
+    # Catches exact-match misses (product codes, names, numbers) that
+    # dense-only search scores poorly.
+    # alpha=1.0 → pure dense, alpha=0.0 → pure BM25.
+    enable_hybrid_search: bool = True
+    hybrid_alpha: float = 0.5
+    bm25_index_path: Path = Path("./data/bm25_index.pkl")
+
     # ── Reranking ─────────────────────────────────────────────────
     # Cross-encoder reranking: retrieve reranker_candidate_k chunks,
     # rerank with cross-encoder, return top retrieval_top_k.
@@ -243,8 +273,53 @@ class Settings(BaseSettings):
     #   hyde       → generate hypothetical doc, embed that
     #   multi_query → rephrase N times, merge results
     #   decompose  → split into sub-questions, answer each
-    enable_query_optimization: bool = False
+    enable_query_optimization: bool = True
     query_optimization_strategy: str = "adaptive"
+    # Step-back prompting: generate an abstract version of the query,
+    # retrieve for both original + abstract, merge results.
+    enable_step_back: bool = True
+
+    # ── Conversational Memory ─────────────────────────────────────
+    # Rolling window of past Q&A pairs injected into the system prompt.
+    # Allows follow-up questions ("what about the next section?").
+    enable_conversational_memory: bool = True
+    conversation_window_size: int = 5
+
+    # ── Contextual Compression ────────────────────────────────────
+    # LLM extracts only the relevant excerpt from each retrieved chunk
+    # before passing to the answer node. Reduces noise in long chunks.
+    # Costs one extra LLM call per chunk — disable on low-latency paths.
+    enable_contextual_compression: bool = False
+
+    # ── CRAG (Corrective RAG) ─────────────────────────────────────
+    # Grades each retrieved chunk as relevant / irrelevant / ambiguous.
+    # Irrelevant chunks are dropped; if too few remain, falls back to
+    # web search. Prevents hallucination from off-topic context.
+    enable_crag: bool = False
+    crag_relevance_threshold: float = 0.5
+
+    # ── RRF (Reciprocal Rank Fusion) ──────────────────────────────
+    # Replaces alpha-blend hybrid merge with RRF: score(d) = Σ 1/(k+rank(d)).
+    # More robust than linear blending — rank position matters, not raw score.
+    # k=60 is the standard constant from the original RRF paper (Cormack 2009).
+    use_rrf: bool = True
+    rrf_k: int = 60
+
+    # ── Incremental Ingestion ─────────────────────────────────────
+    # Skip re-embedding chunks whose content_hash already exists in the store.
+    # Dramatically speeds up re-ingest of lightly-changed documents.
+    enable_incremental_ingestion: bool = True
+
+    # ── Structured Output ─────────────────────────────────────────
+    # Classify query type (comparison/list/explanation/factual/procedural)
+    # and format the answer accordingly (table/bullets/prose/definition/steps).
+    enable_structured_output: bool = True
+
+    # ── Online RAGAS Evaluation ───────────────────────────────────
+    # Sample this fraction of live queries and run faithfulness +
+    # answer_relevance metrics. Results stored in audit log.
+    # 0.05 = 5% sampling — low overhead in production.
+    online_eval_sample_rate: float = 0.05
 
     # ── Guardrails ────────────────────────────────────────────────
     # Input: prompt injection detection, length validation.
@@ -258,13 +333,44 @@ class Settings(BaseSettings):
     enable_faithfulness_check: bool = True
     faithfulness_threshold: float = 0.6
 
+    # ── Redis ─────────────────────────────────────────────────────
+    # Used for: conversation memory (multi-replica safe), semantic cache,
+    # and Celery broker + result backend.
+    # Leave empty to use in-memory fallbacks (single-replica dev mode).
+    redis_url: str = "redis://localhost:6379/0"
+    # Enable Redis for conversation memory (requires Redis running).
+    # False → in-memory dict (lost on restart, single-replica only).
+    use_redis_memory: bool = False
+    # Enable Redis for semantic cache backend.
+    # False → in-memory LRU cache (existing behaviour).
+    use_redis_cache: bool = False
+
+    # ── Celery ────────────────────────────────────────────────────
+    # Celery broker + result backend (defaults to Redis URL above).
+    # Set CELERY_BROKER_URL independently if broker differs from cache Redis.
+    celery_broker_url: str = ""   # empty → falls back to redis_url
+    celery_result_backend: str = ""  # empty → falls back to redis_url
+
+    # ── Tracing ───────────────────────────────────────────────────
+    # LangSmith: set LANGCHAIN_TRACING_V2=true + LANGCHAIN_API_KEY in .env
+    # Langfuse:  set LANGFUSE_HOST + LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY
+    # Both are read directly from env by src/core/tracing.py (no config field needed).
+    # These fields are here as documentation only.
+    langchain_tracing_v2: bool = False
+    langchain_project: str = "enterprise-doc-qa"
+
     # ── Validators ────────────────────────────────────────────────
 
-    @field_validator("upload_dir", "chroma_persist_dir", mode="after")
+    @field_validator(
+        "upload_dir", "chroma_persist_dir",
+        "audit_db_path", "bm25_index_path", "embedding_cache_path",
+        mode="after",
+    )
     @classmethod
-    def _ensure_dir(cls, v: Path) -> Path:
-        """Create directories on startup so the app never crashes on missing dirs."""
-        v.mkdir(parents=True, exist_ok=True)
+    def _ensure_parent_dir(cls, v: Path) -> Path:
+        """Create parent directories on startup so the app never crashes on missing dirs."""
+        target = v if v.suffix == "" else v.parent
+        target.mkdir(parents=True, exist_ok=True)
         return v
 
     # ── Custom source wiring ───────────────────────────────────────

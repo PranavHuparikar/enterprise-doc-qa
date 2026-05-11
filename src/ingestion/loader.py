@@ -7,14 +7,15 @@ Extraction tiers for PDF pages (applied per-page, in order):
     ↓ if text < OCR_CHARS_THRESHOLD chars/page OR >30% non-ASCII (garbled)
   Tier 2 — pdfplumber table extraction (appended to any Tier 1 text)
     ↓ always runs after Tier 1 if tables present
-  Tier 3 — pytesseract OCR (for scanned or garbled pages)
+  Tier 3 — Surya OCR (primary) → Tesseract (fallback) for scanned pages
     ↓ only for pages that failed Tier 1 quality check
   Tier 4 — GPT-4o Vision (for pages with embedded images/charts)
     ↓ only when PyMuPDF confirms image pixels exist on that page
 
 Translation pipeline (runs after all extraction, before returning):
-  langdetect → detect language of full document text
-  deep-translator → translate non-English text to English
+  Unicode script detection → instant Indian language ID (no ML)
+  langdetect → non-Indian scripts + Devanagari disambiguation
+  IndicTrans2 (primary) / Google Translate (fallback) → English
   Original language + translated=True stored in metadata.
   Translation happens BEFORE chunking so chunk boundaries
   fall on English text, not mixed-language sentence fragments.
@@ -27,8 +28,11 @@ Vision is an API call (cost) so it only runs when images are confirmed.
 """
 
 import base64
+import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -39,6 +43,41 @@ from src.core.retry import openai_retry
 
 logger = get_logger(__name__)
 settings = get_settings()
+
+
+# ── Indian script detection constants ─────────────────────────────────────────
+# Each Indian script maps uniquely to one language in Unicode — no ML needed.
+# Devanagari covers Hindi, Marathi, Nepali; langdetect disambiguates those.
+_INDIC_SCRIPT_MAP: list[tuple[int, int, str]] = [
+    (0x0900, 0x097F, "hi"),   # Devanagari → Hindi (may be mr/ne, refined below)
+    (0x0980, 0x09FF, "bn"),   # Bengali
+    (0x0A00, 0x0A7F, "pa"),   # Gurmukhi → Punjabi
+    (0x0A80, 0x0AFF, "gu"),   # Gujarati
+    (0x0B00, 0x0B7F, "or"),   # Odia
+    (0x0B80, 0x0BFF, "ta"),   # Tamil
+    (0x0C00, 0x0C7F, "te"),   # Telugu
+    (0x0C80, 0x0CFF, "kn"),   # Kannada
+    (0x0D00, 0x0D7F, "ml"),   # Malayalam
+]
+
+# FLORES-200 codes used by IndicTrans2 (indic → English direction)
+_LANG_TO_FLORES: dict[str, str] = {
+    "hi": "hin_Deva", "mr": "mar_Deva", "ne": "npi_Deva",
+    "bn": "ben_Beng", "pa": "pan_Guru", "gu": "guj_Gujr",
+    "or": "ory_Orya", "ta": "tam_Taml", "te": "tel_Telu",
+    "kn": "kan_Knda", "ml": "mal_Mlym",
+}
+
+# Surya language codes (ISO 639-1) for recognition model
+_SURYA_LANGS: list[str] = ["en", "hi", "ta", "te", "ml", "kn", "bn", "mr", "gu", "pa", "or"]
+
+# Sentinel — marks that a model load was attempted and failed; don't retry.
+_LOAD_FAILED = object()
+
+# ── Thread-safety locks for parallel page processing ─────────────────────────
+_vision_lock = threading.Lock()         # guards _vision_pages_used counter
+_surya_load_lock = threading.Lock()     # prevents concurrent Surya model init
+_indictrans2_load_lock = threading.Lock()  # prevents concurrent IT2 model init
 
 
 # ── Data contract ─────────────────────────────────────────────────────────────
@@ -82,6 +121,16 @@ class DocumentLoader:
     """
 
     SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
+
+    # ── Class-level model caches (shared across all instances / documents) ─────
+    # None = not yet loaded; _LOAD_FAILED = tried and failed (don't retry);
+    # anything else = the loaded model object.
+    _surya_det_model = None
+    _surya_det_processor = None
+    _surya_rec_model = None
+    _surya_rec_processor = None
+    _indictrans2_model = None
+    _indictrans2_tokenizer = None
 
     def load(self, file_path: str | Path) -> RawDocument:
         """Load a single document, applying the appropriate loader."""
@@ -161,6 +210,7 @@ class DocumentLoader:
 
         # ── Docling unavailable / failed — use per-page tiered pipeline ───────
         logger.info(f"{path.name}: Docling skipped → falling back to tiered pipeline")
+        self._vision_pages_used = 0  # reset per-document Vision page counter
         try:
             import pypdf
         except ImportError:
@@ -170,18 +220,38 @@ class DocumentLoader:
             reader = pypdf.PdfReader(f)
             page_count = len(reader.pages)
 
+        # ── Parallel page extraction ──────────────────────────────────────────
+        # ThreadPoolExecutor parallelises Vision API calls (I/O bound) and
+        # Tesseract subprocess calls. Surya and the GIL still serialise
+        # model inference, but Vision latency (2-5s/page) is the bottleneck
+        # for image-heavy documents. Cap workers at 4 to avoid rate limits.
+        max_workers = min(4, page_count)
+        results: dict[int, tuple[str, int]] = {}
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(self._extract_page, path, pn, page_count): pn
+                for pn in range(page_count)
+            }
+            for future in as_completed(futures):
+                pn = futures[future]
+                try:
+                    results[pn] = future.result()
+                except Exception as e:
+                    logger.error(f"{path.name} page {pn + 1}: extraction failed — {e}")
+                    results[pn] = ("", 0)
+
+        # Reassemble in page order
         page_texts: list[str] = []
         total_tables = 0
+        for pn in sorted(results):
+            text, tables = results[pn]
+            total_tables += tables
+            if text.strip():
+                page_texts.append(text)
 
-        for page_num in range(page_count):
-            try:
-                page_text, table_count = self._extract_page(path, page_num, page_count)
-                total_tables += table_count
-                if page_text.strip():
-                    page_texts.append(page_text)
-            except Exception as e:
-                logger.error(f"{path.name} page {page_num + 1}: extraction failed — {e}")
-
+        # Stitch tables that were split across page boundaries
+        page_texts = self._stitch_tables(page_texts)
         full_text = "\n\n".join(page_texts)
         if not full_text.strip():
             logger.warning(f"PDF produced no text: {path.name}")
@@ -195,6 +265,43 @@ class DocumentLoader:
             metadata={"page_count": page_count, "table_count": total_tables, "extractor": "tiered"},
         )
         return self._translate_if_needed(doc)
+
+    def _stitch_tables(self, page_texts: list[str]) -> list[str]:
+        """
+        Merge Markdown tables that were split across page boundaries.
+
+        Heuristic: when page N ends with a table data row (`| ... |`) and
+        page N+1 immediately starts with another data row (not a header
+        separator `| --- |`), they belong to the same table. The page break
+        was inserted mid-table by the PDF renderer; removing it restores the
+        correct structure so the LLM sees a complete table in one chunk.
+
+        Pages are merged in-place and the list is shortened. Multiple
+        consecutive continuations are handled by repeated passes through
+        the while loop.
+        """
+        if len(page_texts) < 2:
+            return page_texts
+
+        result = list(page_texts)
+        i = 0
+        while i < len(result) - 1:
+            last_line = result[i].rstrip().split("\n")[-1].strip()
+            first_lines = [l.strip() for l in result[i + 1].lstrip().split("\n") if l.strip()]
+            first_line = first_lines[0] if first_lines else ""
+
+            last_is_row = last_line.startswith("|") and last_line.endswith("|")
+            first_is_row = first_line.startswith("|") and first_line.endswith("|")
+            first_is_separator = "---" in first_line and first_is_row
+
+            if last_is_row and first_is_row and not first_is_separator:
+                result[i] = result[i].rstrip() + "\n" + result[i + 1].lstrip()
+                result.pop(i + 1)
+                logger.debug(f"Stitched table continuation at page-text index {i}")
+            else:
+                i += 1
+
+        return result
 
     # ── Tier 0: Docling unified parser ────────────────────────────────────────
 
@@ -221,7 +328,30 @@ class DocumentLoader:
 
         try:
             logger.info(f"{path.name}: Running Docling (Tier 0)…")
-            converter = DocumentConverter()
+            # Configure Docling to use Tesseract with Indian language packs
+            # instead of the default EasyOCR backend. Tesseract is already
+            # installed in the container with all 11 Indian script models.
+            try:
+                from docling.datamodel.pipeline_options import (
+                    PdfPipelineOptions,
+                    TesseractCliOcrOptions,
+                )
+                from docling.document_converter import InputFormat, PdfFormatOption
+
+                _ocr_langs = ["eng", "hin", "tam", "tel", "mal", "kan",
+                               "ben", "mar", "guj", "pan", "ori"]
+                _opts = PdfPipelineOptions()
+                _opts.do_ocr = True
+                _opts.ocr_options = TesseractCliOcrOptions(lang=_ocr_langs)
+                converter = DocumentConverter(
+                    format_options={
+                        InputFormat.PDF: PdfFormatOption(pipeline_options=_opts)
+                    }
+                )
+                logger.debug(f"{path.name}: Docling using Tesseract OCR backend")
+            except Exception:
+                converter = DocumentConverter()  # fallback to Docling defaults
+
             result = converter.convert(str(path))
             markdown = result.document.export_to_markdown()
             logger.info(
@@ -258,24 +388,30 @@ class DocumentLoader:
         else:
             base_text = tier1_text
 
-        # ── Tier 4: GPT-4o Vision for pages with embedded images ──────────────
-        # Three cases:
-        # A) All prior tiers produced nothing (empty base_text + no tables):
-        #    Force Vision unconditionally — the page is visual content and
-        #    this is the last resort. Skipping the image-gate here handles
-        #    PDFs where photos are embedded as inline streams rather than
-        #    XObjects (common with phone camera → PDF converters).
-        # B) OCR ran and produced ≥300 chars: Tesseract read the page well;
-        #    Vision would duplicate work at API cost — skip it.
-        # C) Everything else (digital page with images, OCR that got little
-        #    text, handwriting): run Vision normally through the image gate.
+        # ── Tier 4: Vision routing ────────────────────────────────────────────
+        # Handwriting heuristic: OCR attempted but returned < 50 chars AND the
+        # page contains image content → almost certainly handwritten. Route to
+        # handwriting-specific Vision prompt (better at cursive transcription).
         all_empty = not base_text.strip() and not table_md.strip()
+        possibly_handwritten = (
+            not all_empty
+            and needs_ocr
+            and len(base_text.strip()) < 50
+            and self._page_has_images(path, page_num)
+        )
+
         if all_empty:
             logger.info(
                 f"{path.name} p{page_num + 1}/{page_count}: "
-                f"all tiers empty → forcing Vision as last resort"
+                "all tiers empty → forcing Vision (handwriting/inline-image mode)"
             )
-            vision_text = self._tier4_vision(path, page_num, force=True)
+            vision_text = self._tier4_vision(path, page_num, force=True, handwriting=True)
+        elif possibly_handwritten:
+            logger.info(
+                f"{path.name} p{page_num + 1}/{page_count}: "
+                "sparse OCR + image content → handwriting Vision"
+            )
+            vision_text = self._tier4_vision(path, page_num, force=True, handwriting=True)
         elif needs_ocr and len(base_text.strip()) >= 300:
             vision_text = ""  # OCR produced good text; Vision not needed
         else:
@@ -384,75 +520,139 @@ class DocumentLoader:
 
     def _tier3_ocr(self, path: Path, page_num: int) -> str:
         """
-        OCR a single PDF page using pytesseract + pdf2image.
+        OCR dispatcher: Surya (primary) → Tesseract (fallback).
 
-        Why pdf2image?
-        pytesseract works on PIL Images, not PDFs directly.
-        pdf2image renders each PDF page at 300 DPI — high enough for
-        Tesseract to accurately recognise small Indian script characters.
-
-        Why 300 DPI?
-        Tesseract's accuracy drops significantly below 200 DPI.
-        300 DPI is the standard for document OCR — higher wastes memory
-        with diminishing quality returns.
-
-        Language string (e.g. "eng+hin+tam") tells Tesseract which trained
-        models to load. Loading all 11 language packs adds ~200MB RAM but
-        handles mixed-language documents (e.g. English + Hindi headings).
+        Renders the page once at 300 DPI via pdf2image, then tries:
+        1. Surya — transformer-based OCR, significantly better on Indian scripts
+           and complex layouts. Models cached after first load (~500MB).
+        2. Tesseract — rule-based OCR, lighter, works offline without HuggingFace.
+           Still available as a reliable fallback when Surya is not installed.
         """
         try:
             from pdf2image import convert_from_path
-            import pytesseract
         except ImportError:
-            logger.warning(
-                "pdf2image or pytesseract not installed — OCR unavailable. "
-                "Run: pip install pdf2image pytesseract"
-            )
+            logger.warning("pdf2image not installed — OCR unavailable")
             return ""
 
         try:
             images = convert_from_path(
                 str(path),
                 dpi=300,
-                first_page=page_num + 1,  # pdf2image pages are 1-indexed
+                first_page=page_num + 1,
                 last_page=page_num + 1,
             )
-            if not images:
-                return ""
-
-            text = pytesseract.image_to_string(
-                images[0],
-                lang=settings.tesseract_languages,
-            )
-            logger.debug(
-                f"OCR page {page_num + 1}: {len(text)} chars extracted"
-            )
-            return text.strip()
-
         except Exception as e:
-            logger.warning(f"OCR failed on page {page_num + 1}: {e}")
+            logger.warning(f"PDF render failed for OCR (page {page_num + 1}): {e}")
+            return ""
+
+        if not images:
+            return ""
+        pil_image = images[0]
+
+        surya_text = self._tier3_surya(pil_image, page_num)
+        if surya_text.strip():
+            return surya_text
+
+        return self._tier3_tesseract(pil_image, page_num)
+
+    def _tier3_surya(self, pil_image, page_num: int) -> str:
+        """
+        OCR using Surya (Datalab.to). Transformer-based, handles 90+ languages
+        including all Indian scripts with much higher accuracy than Tesseract.
+        Models are downloaded from HuggingFace on first use and cached.
+        Returns "" on import error or model failure so Tesseract takes over.
+        """
+        try:
+            from surya.ocr import run_ocr
+            from surya.model.detection.model import (
+                load_model as load_det_model,
+                load_processor as load_det_processor,
+            )
+            from surya.model.recognition.model import load_model as load_rec_model
+            from surya.model.recognition.processor import load_processor as load_rec_processor
+        except ImportError:
+            logger.debug("surya-ocr not installed — using Tesseract fallback")
+            return ""
+
+        # Load models once; lock prevents concurrent loads under parallel page processing.
+        with _surya_load_lock:
+            if DocumentLoader._surya_det_model is None:
+                try:
+                    logger.info("Loading Surya OCR models (first use — downloading from HuggingFace)…")
+                    DocumentLoader._surya_det_processor = load_det_processor()
+                    DocumentLoader._surya_det_model = load_det_model()
+                    DocumentLoader._surya_rec_model = load_rec_model()
+                    DocumentLoader._surya_rec_processor = load_rec_processor()
+                    logger.info("Surya OCR models loaded.")
+                except Exception as e:
+                    logger.warning(f"Surya model load failed: {e} — disabling Surya for this session")
+                    DocumentLoader._surya_det_model = _LOAD_FAILED
+
+        if DocumentLoader._surya_det_model is _LOAD_FAILED:
+            return ""
+
+        try:
+            predictions = run_ocr(
+                [pil_image],
+                [_SURYA_LANGS],
+                DocumentLoader._surya_det_model,
+                DocumentLoader._surya_det_processor,
+                DocumentLoader._surya_rec_model,
+                DocumentLoader._surya_rec_processor,
+            )
+            if not predictions or not predictions[0].text_lines:
+                return ""
+            text = "\n".join(line.text for line in predictions[0].text_lines)
+            logger.debug(f"Surya OCR page {page_num + 1}: {len(text)} chars")
+            return text.strip()
+        except Exception as e:
+            logger.warning(f"Surya OCR failed page {page_num + 1}: {e} — falling back to Tesseract")
+            return ""
+
+    def _tier3_tesseract(self, pil_image, page_num: int) -> str:
+        """
+        OCR using pytesseract (Tesseract). Fallback when Surya is unavailable
+        or fails. Requires tesseract-ocr system packages (installed in Dockerfile).
+        Language string loads all 11 Indian script packs simultaneously.
+        """
+        try:
+            import pytesseract
+        except ImportError:
+            logger.warning("pytesseract not installed — OCR unavailable")
+            return ""
+
+        try:
+            text = pytesseract.image_to_string(pil_image, lang=settings.tesseract_languages)
+            logger.debug(f"Tesseract OCR page {page_num + 1}: {len(text)} chars")
+            return text.strip()
+        except Exception as e:
+            logger.warning(f"Tesseract OCR failed page {page_num + 1}: {e}")
             return ""
 
     # ── Tier 4 ────────────────────────────────────────────────────────────────
 
-    def _tier4_vision(self, path: Path, page_num: int, force: bool = False) -> str:
+    def _tier4_vision(
+        self, path: Path, page_num: int, force: bool = False, handwriting: bool = False
+    ) -> str:
         """
         Describe charts/images on a PDF page using GPT-4o Vision.
 
-        Normal mode (force=False): gated by _page_has_images() so Vision only
-        fires when PyMuPDF detects embedded raster content. Keeps costs near
-        zero for text-heavy document collections.
-
-        Force mode (force=True): skips the image gate. Used when all other
-        tiers produced nothing — the page MUST be visual content (otherwise
-        some text would have been extracted). This handles PDFs produced by
-        phone camera apps that embed the photo as an inline image stream
-        rather than a registered XObject, which get_images() would miss.
-        In force mode, _render_page_as_base64 renders what the page LOOKS
-        like (not how it is stored), so it always captures the visual content.
+        force=True: skips the image gate (caller already confirmed visual content).
+        handwriting=True: routes to the handwriting-specialised prompt instead
+            of the general chart/text extraction prompt.
         """
         if not force and not self._page_has_images(path, page_num):
             return ""
+
+        # Thread-safe vision counter (parallel page processing uses threads).
+        with _vision_lock:
+            vision_used = getattr(self, "_vision_pages_used", 0)
+            if vision_used >= settings.max_vision_pages:
+                logger.info(
+                    f"{path.name} p{page_num + 1}: Vision cap ({settings.max_vision_pages} pages) reached — skipping"
+                )
+                return ""
+            self._vision_pages_used = vision_used + 1
 
         if not settings.openai_api_key:
             logger.debug("Vision skipped — OPENAI_API_KEY not set")
@@ -463,6 +663,8 @@ class DocumentLoader:
             if not image_b64:
                 return ""
 
+            if handwriting:
+                return self._call_vision_handwriting_api(image_b64, page_num)
             return self._call_vision_api(image_b64, page_num)
 
         except Exception as e:
@@ -531,10 +733,12 @@ class DocumentLoader:
     @openai_retry
     def _call_vision_api(self, image_b64: str, page_num: int) -> str:
         """
-        Call GPT-4o-mini Vision to describe charts and images on a page.
-        Returns a text description prefixed with [Vision Extract] so
-        the chunker and LLM can distinguish it from extracted document text.
-        Retried up to 4 times with exponential backoff on 429/5xx errors.
+        GPT-4o Vision extraction for charts, tables, and mixed visual content.
+
+        Prompt upgraded (Phase C) to extract chart data values explicitly
+        rather than only describing them in prose — critical for numerical
+        Q&A ("What was Q3 revenue?"). Tables are reproduced as Markdown so
+        the LLM sees structured rows and columns, not linearised cell text.
         """
         try:
             from openai import OpenAI
@@ -552,16 +756,15 @@ class DocumentLoader:
                         {
                             "type": "text",
                             "text": (
-                                "This is a page from an enterprise document. "
-                                "Extract and transcribe ALL text you can read, "
-                                "including handwritten text, printed certificates, "
-                                "stamps, and signatures. "
-                                "Also describe any charts, graphs, tables, or diagrams "
-                                "with specific numbers, labels, and trends. "
-                                "Preserve the structure: headings, fields, values. "
-                                "If the page contains a certificate or official document, "
-                                "extract every field name and its value. "
-                                "If there is truly no readable content, reply with "
+                                "This is a page from an enterprise document. Extract everything:\n"
+                                "1. ALL visible text (printed and handwritten)\n"
+                                "2. Charts/graphs: state the chart type, then list EVERY data point "
+                                "with its exact label and value (e.g. 'Q1: ₹42L, Q2: ₹55L, Q3: ₹68L')\n"
+                                "3. Tables: reproduce as Markdown (| col | col |)\n"
+                                "4. Diagrams/flowcharts: describe structure and label all components\n"
+                                "5. Certificates/stamps/seals: extract every field name and its value\n"
+                                "Be precise with numbers, percentages, currency, dates, and units. "
+                                "If the page has truly no readable content, reply with "
                                 "'No significant visual content.'"
                             ),
                         },
@@ -584,6 +787,62 @@ class DocumentLoader:
 
         logger.info(f"Vision API described page {page_num + 1}: {len(description)} chars")
         return f"[Vision Extract — Page {page_num + 1}]\n{description}"
+
+    @openai_retry
+    def _call_vision_handwriting_api(self, image_b64: str, page_num: int) -> str:
+        """
+        GPT-4o Vision specialised for handwritten content.
+
+        Used when Surya+Tesseract returned very little text but the page
+        has confirmed image content — indicating handwriting, cursive notes,
+        hand-drawn diagrams, or hybrid print+handwriting forms.
+        """
+        try:
+            from openai import OpenAI
+        except ImportError:
+            return ""
+
+        client = OpenAI(api_key=settings.openai_api_key)
+        response = client.chat.completions.create(
+            model=settings.vision_model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "This page likely contains handwritten content. Transcribe carefully:\n"
+                                "1. ALL handwritten text, preserving paragraph and line structure\n"
+                                "2. Dates, names, and signatures — transcribe exactly as written\n"
+                                "3. Form fields: include the printed label AND its handwritten value "
+                                "(e.g. 'Name: राम कुमार, Date: 15/03/2024')\n"
+                                "4. Numbers, calculations, and amounts\n"
+                                "5. Any printed text or rubber stamps alongside the handwriting\n"
+                                "Mark illegible words as [unclear]. "
+                                "If no handwriting or text is visible, reply with "
+                                "'No significant visual content.'"
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{image_b64}",
+                                "detail": "high",
+                            },
+                        },
+                    ],
+                }
+            ],
+            max_tokens=1024,
+        )
+        description = response.choices[0].message.content.strip()
+
+        if "no significant visual" in description.lower():
+            return ""
+
+        logger.info(f"Handwriting Vision transcribed page {page_num + 1}: {len(description)} chars")
+        return f"[Handwriting Extract — Page {page_num + 1}]\n{description}"
 
     # ── Text / DOCX loaders ───────────────────────────────────────────────────
 
@@ -650,6 +909,11 @@ class DocumentLoader:
         if not content.strip():
             logger.warning(f"DOCX appears empty: {path.name}")
 
+        # Extract and describe embedded images (diagrams, charts, photos) via Vision
+        image_descriptions = self._extract_docx_images(doc_obj, path.name)
+        if image_descriptions:
+            content = (content + "\n\n" + "\n\n".join(image_descriptions)).strip()
+
         doc = RawDocument(
             content=content,
             file_name=path.name,
@@ -659,6 +923,104 @@ class DocumentLoader:
             metadata={"table_count": table_count},
         )
         return self._translate_if_needed(doc)
+
+    def _extract_docx_images(self, doc_obj, file_name: str) -> list[str]:
+        """
+        Iterate DOCX relationship parts and call Vision on each embedded image.
+
+        python-docx stores images as ImagePart objects inside the package OPC
+        structure. Each image is accessible via doc_obj.part.rels — a dict of
+        {rId: relationship}. The blob (raw bytes) + content_type live on the
+        target part, so no disk I/O is needed.
+
+        Returns a list of Vision description strings (one per image).
+        Empty list when Vision is disabled or no images are found.
+        """
+        if not settings.openai_api_key:
+            return []
+
+        descriptions: list[str] = []
+        try:
+            from docx.parts.image import ImagePart
+        except ImportError:
+            return []
+
+        seen_blobs: set[int] = set()  # deduplicate by content hash
+        for rel in doc_obj.part.rels.values():
+            try:
+                if not isinstance(rel.target_part, ImagePart):
+                    continue
+                img_part = rel.target_part
+                blob: bytes = img_part.blob
+                blob_id = hash(blob)
+                if blob_id in seen_blobs:
+                    continue
+                seen_blobs.add(blob_id)
+
+                content_type: str = img_part.content_type  # e.g. "image/jpeg"
+                img_idx = len(descriptions)
+                desc = self._describe_image_bytes(
+                    blob, content_type, label=f"{file_name} image {img_idx + 1}"
+                )
+                if desc:
+                    descriptions.append(desc)
+            except Exception as e:
+                logger.debug(f"DOCX image rel extraction failed: {e}")
+
+        if descriptions:
+            logger.info(f"{file_name}: extracted {len(descriptions)} embedded image(s) via Vision")
+        return descriptions
+
+    def _describe_image_bytes(self, blob: bytes, content_type: str, label: str) -> str:
+        """
+        Send raw image bytes to GPT-4o Vision and return a text description.
+        Used for embedded images in DOCX files (not PDF page renders).
+        """
+        try:
+            from openai import OpenAI
+        except ImportError:
+            return ""
+
+        try:
+            image_b64 = base64.b64encode(blob).decode("utf-8")
+            client = OpenAI(api_key=settings.openai_api_key)
+            response = client.chat.completions.create(
+                model=settings.vision_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "This is an embedded image from an enterprise document. "
+                                    "Extract and transcribe ALL text you can read. "
+                                    "Describe any charts, graphs, tables, or diagrams "
+                                    "with specific numbers, labels, and trends. "
+                                    "If there is truly no readable content, reply with "
+                                    "'No significant visual content.'"
+                                ),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:{content_type};base64,{image_b64}",
+                                    "detail": "high",
+                                },
+                            },
+                        ],
+                    }
+                ],
+                max_tokens=1024,
+            )
+            desc = response.choices[0].message.content.strip()
+            if "no significant visual" in desc.lower():
+                return ""
+            logger.info(f"Vision described '{label}': {len(desc)} chars")
+            return f"[Vision Extract — {label}]\n{desc}"
+        except Exception as e:
+            logger.warning(f"Vision API failed for '{label}': {e}")
+            return ""
 
     # ── Translation ───────────────────────────────────────────────────────────
 
@@ -715,64 +1077,214 @@ class DocumentLoader:
 
     def _detect_language(self, text: str) -> str:
         """
-        Detect the language of a text sample using langdetect.
-        Returns a BCP-47 code (e.g. 'hi', 'ta', 'en').
-        Falls back to 'en' on any error so the pipeline never stalls.
-
-        We sample the first 1000 chars — enough for reliable detection
-        without the cost of processing the entire document.
+        Two-stage language detection:
+        1. Unicode script detection — instant, zero dependencies, perfect for
+           Indian scripts (each script block uniquely identifies a language
+           except Devanagari which covers Hindi/Marathi/Nepali).
+        2. langdetect fallback — for Latin-script languages and to disambiguate
+           Devanagari (hi vs mr vs ne). Samples from beginning + middle + end
+           so an English header doesn't mask a Hindi body.
         """
+        # Stage 1: Indian script detection via Unicode ranges
+        script_lang = self._detect_indic_script(text)
+        if script_lang and script_lang != "hi":
+            # Non-Devanagari Indian script → unambiguous (Tamil, Telugu, etc.)
+            return script_lang
+
+        # Stage 2: langdetect for everything else + Devanagari disambiguation
         try:
-            from langdetect import detect
-            sample = text[:1000]
+            from langdetect import detect, DetectorFactory
+            DetectorFactory.seed = 0
+            n = len(text)
+            if n <= 3000:
+                sample = text
+            else:
+                chunk = 1000
+                mid = n // 2
+                sample = (
+                    text[:chunk] + " "
+                    + text[mid : mid + chunk] + " "
+                    + text[-chunk:]
+                )
             lang = detect(sample)
+            # If script detection found Devanagari but langdetect says something
+            # unrelated (often happens with short mixed docs), trust the script.
+            if script_lang == "hi" and lang not in ("hi", "mr", "ne", "sa"):
+                return "hi"
             return lang
         except Exception as e:
             logger.debug(f"Language detection failed: {e} — assuming 'en'")
-            return "en"
+            return script_lang or "en"
+
+    def _detect_indic_script(self, text: str) -> str:
+        """
+        Count characters by Unicode script block. Return the BCP-47 code
+        for the dominant Indian script if it covers ≥5% of the text,
+        otherwise return "" (text is primarily non-Indian script).
+
+        5% threshold: handles forms/documents that mix English headers with
+        Indian-script body content without false-triggering on a few loanwords.
+        """
+        if not text:
+            return ""
+        total = len(text)
+        counts: dict[str, int] = {}
+        for ch in text:
+            cp = ord(ch)
+            for lo, hi, lang in _INDIC_SCRIPT_MAP:
+                if lo <= cp <= hi:
+                    counts[lang] = counts.get(lang, 0) + 1
+                    break
+        if not counts:
+            return ""
+        dominant, count = max(counts.items(), key=lambda kv: kv[1])
+        return dominant if count / total >= 0.05 else ""
 
     def _translate_text(self, text: str, source_lang: str) -> str:
         """
-        Translate text to English using deep-translator (Google backend).
+        Translation dispatcher: IndicTrans2 (primary) → Google Translate (fallback).
 
-        Google Translate has a 5000-character limit per request.
-        We split on paragraph boundaries to stay under the limit while
-        preserving as much semantic context per request as possible.
-        Splitting at word boundaries (not mid-word) avoids garbled output.
+        IndicTrans2 (AI4Bharat) provides much higher quality for all 22 Indian
+        scheduled languages. Model (~1.2GB) is downloaded from HuggingFace on
+        first use and cached. Falls back to Google Translate if not installed,
+        not downloaded, or for languages outside IndicTrans2's coverage.
+        """
+        flores_code = _LANG_TO_FLORES.get(source_lang)
+        if flores_code:
+            result = self._translate_indictrans2(text, flores_code)
+            if result:
+                return result
+
+        return self._translate_google(text, source_lang)
+
+    def _translate_indictrans2(self, text: str, src_flores: str) -> str:
+        """
+        Translate Indian-language text to English using IndicTrans2
+        (model: ai4bharat/indictrans2-indic-en-1B via HuggingFace transformers).
+
+        Uses FLORES-200 language codes (e.g. "hin_Deva") as required by the
+        model's tokenizer. Splits on paragraphs to stay within the 256-token
+        limit per inference call. Model is cached after first load.
+        Returns "" on any error so Google Translate fallback kicks in.
+        """
+        try:
+            import torch
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+        except ImportError:
+            return ""
+
+        model_name = "ai4bharat/indictrans2-indic-en-1B"
+
+        with _indictrans2_load_lock:
+            if DocumentLoader._indictrans2_tokenizer is None:
+                try:
+                    logger.info(
+                        "Loading IndicTrans2 model (first use — ~1.2GB download from HuggingFace)…"
+                    )
+                    DocumentLoader._indictrans2_tokenizer = AutoTokenizer.from_pretrained(
+                        model_name, trust_remote_code=True
+                    )
+                    DocumentLoader._indictrans2_model = AutoModelForSeq2SeqLM.from_pretrained(
+                        model_name, trust_remote_code=True
+                    )
+                    logger.info("IndicTrans2 model loaded.")
+                except Exception as e:
+                    logger.warning(
+                        f"IndicTrans2 model load failed: {e} — using Google Translate fallback"
+                    )
+                    DocumentLoader._indictrans2_tokenizer = _LOAD_FAILED
+
+        if DocumentLoader._indictrans2_tokenizer is _LOAD_FAILED:
+            return ""
+
+        tokenizer = DocumentLoader._indictrans2_tokenizer
+        model = DocumentLoader._indictrans2_model
+
+        try:
+            tokenizer.src_lang = src_flores
+            # Resolve the forced BOS token for English output
+            try:
+                eng_bos = tokenizer.lang_code_to_id["eng_Latn"]
+            except (AttributeError, KeyError):
+                eng_bos = tokenizer.convert_tokens_to_ids("eng_Latn")
+
+            paragraphs = text.split("\n\n")
+            translated_parts: list[str] = []
+            batch = ""
+
+            for para in paragraphs:
+                if len(batch) + len(para) + 2 > 1500:
+                    if batch.strip():
+                        translated_parts.append(
+                            self._call_indictrans2_chunk(tokenizer, model, batch, eng_bos)
+                        )
+                    batch = para
+                else:
+                    batch = (batch + "\n\n" + para).lstrip("\n")
+
+            if batch.strip():
+                translated_parts.append(
+                    self._call_indictrans2_chunk(tokenizer, model, batch, eng_bos)
+                )
+
+            return "\n\n".join(p for p in translated_parts if p)
+        except Exception as e:
+            logger.warning(f"IndicTrans2 translation failed: {e} — falling back to Google Translate")
+            return ""
+
+    def _call_indictrans2_chunk(self, tokenizer, model, text: str, eng_bos: int) -> str:
+        """Translate a single text chunk via IndicTrans2, return original on failure."""
+        try:
+            import torch
+            inputs = tokenizer(
+                text,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=256,
+            )
+            with torch.no_grad():
+                outputs = model.generate(
+                    **inputs,
+                    num_beams=4,
+                    max_length=512,
+                    forced_bos_token_id=eng_bos,
+                )
+            results = tokenizer.batch_decode(outputs, skip_special_tokens=True)
+            return results[0] if results else text
+        except Exception as e:
+            logger.warning(f"IndicTrans2 chunk failed: {e}")
+            return text
+
+    def _translate_google(self, text: str, source_lang: str) -> str:
+        """
+        Translate text to English using deep-translator (Google backend).
+        Fallback when IndicTrans2 is unavailable or the language is outside
+        its coverage. Splits on paragraph boundaries to stay under the
+        Google Translate 5000-character limit per request.
         """
         try:
             from deep_translator import GoogleTranslator
         except ImportError:
-            logger.warning(
-                "deep-translator not installed — skipping translation. "
-                "Run: pip install deep-translator"
-            )
+            logger.warning("deep-translator not installed — skipping translation")
             return ""
 
-        max_chars = 4500  # Conservative limit below Google's 5000-char cap
+        max_chars = 4500
         translator = GoogleTranslator(source=source_lang, target="en")
-
-        # Split into paragraph-aligned chunks under the character limit
         paragraphs = text.split("\n\n")
         translated_parts: list[str] = []
         current_batch = ""
 
         for para in paragraphs:
-            # If adding this paragraph would exceed limit, flush first
             if len(current_batch) + len(para) + 2 > max_chars:
                 if current_batch.strip():
-                    translated_parts.append(
-                        self._translate_chunk(translator, current_batch)
-                    )
+                    translated_parts.append(self._translate_chunk(translator, current_batch))
                 current_batch = para
             else:
                 current_batch = (current_batch + "\n\n" + para).lstrip("\n")
 
-        # Flush remaining text
         if current_batch.strip():
-            translated_parts.append(
-                self._translate_chunk(translator, current_batch)
-            )
+            translated_parts.append(self._translate_chunk(translator, current_batch))
 
         return "\n\n".join(p for p in translated_parts if p)
 

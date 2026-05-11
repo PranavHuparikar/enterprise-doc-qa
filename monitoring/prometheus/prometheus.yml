@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: enterprise-doc-qa
+    env: production
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []  # add alertmanager host:port here
+
+scrape_configs:
+  # Scrape the FastAPI /metrics endpoint
+  - job_name: docqa_api
+    static_configs:
+      - targets:
+          - api:8000      # Docker Compose service name
+          # In Kubernetes, use service discovery instead:
+          # kubernetes_sd_configs + relabeling
+    metrics_path: /metrics
+    scrape_interval: 15s
+
+  # Scrape Prometheus itself
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090

@@ -45,6 +45,17 @@ class AgentState(TypedDict):
 
     error: If something goes wrong, store the error message here.
     The graph routes to an error handling node based on this field.
+
+    conversation_history: Rolling window of (question, answer) pairs from
+    prior turns in this session. Injected into the system prompt so the
+    LLM can resolve follow-up questions ("what about the next section?").
+
+    session_id: Opaque string that links turns within one user session.
+    Used as the key into the in-memory conversation store.
+
+    query_type: Classification of the query detected by structured-output
+    node. Values: "comparison" | "list" | "explanation" | "factual" |
+    "procedural". Drives answer formatting.
     """
     messages: Annotated[Sequence[BaseMessage], operator.add]
     query: str
@@ -53,3 +64,6 @@ class AgentState(TypedDict):
     answer: str
     iterations: int
     error: str
+    conversation_history: list[tuple[str, str]]
+    session_id: str
+    query_type: str
