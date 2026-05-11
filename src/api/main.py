@@ -18,6 +18,8 @@ Endpoints:
   POST   /eval/generate           — auto-generate RAGAS eval dataset from docs
   POST   /eval/run                — run RAGAS evaluation on generated dataset
   GET    /debug/search            — raw retrieval scores (no threshold filter)
+  GET    /tuner/params            — current values of all tunable parameters
+  PATCH  /tuner/params            — apply runtime parameter overrides (no restart)
 """
 
 import asyncio
@@ -1399,3 +1401,53 @@ def _markdown_to_pdf(markdown_text: str, title: str = "Report") -> bytes:
 
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
+
+
+# ── Tuner endpoints ───────────────────────────────────────────────────────────
+
+import threading as _threading
+
+_TUNABLE_PARAMS = {
+    "hybrid_alpha":                 {"type": float, "min": 0.0, "max": 1.0},
+    "retrieval_top_k":              {"type": int,   "min": 3,   "max": 15},
+    "reranker_candidate_k":         {"type": int,   "min": 5,   "max": 30},
+    "enable_contextual_compression": {"type": bool},
+    "enable_crag":                  {"type": bool},
+}
+_tuner_lock = _threading.Lock()
+
+
+class TunerParamUpdate(BaseModel):
+    params: dict
+
+
+@app.get("/tuner/params", tags=["tuner"])
+async def get_tuner_params():
+    """Return current values of all tunable parameters."""
+    return {name: getattr(settings, name) for name in _TUNABLE_PARAMS}
+
+
+@app.patch("/tuner/params", tags=["tuner"])
+async def update_tuner_params(body: TunerParamUpdate):
+    """
+    Apply runtime parameter overrides without server restart.
+    All modules share the same cached Settings singleton, so changes
+    take effect on the next request.
+    """
+    with _tuner_lock:
+        updated = {}
+        for name, value in body.params.items():
+            if name not in _TUNABLE_PARAMS:
+                raise HTTPException(status_code=400, detail=f"Unknown tunable param: {name}")
+            meta = _TUNABLE_PARAMS[name]
+            typed = meta["type"](value)
+            if "min" in meta and typed < meta["min"]:
+                raise HTTPException(status_code=400, detail=f"{name} must be >= {meta['min']}")
+            if "max" in meta and typed > meta["max"]:
+                raise HTTPException(status_code=400, detail=f"{name} must be <= {meta['max']}")
+            setattr(settings, name, typed)
+            updated[name] = typed
+    return {
+        "updated": updated,
+        "current": {name: getattr(settings, name) for name in _TUNABLE_PARAMS},
+    }
