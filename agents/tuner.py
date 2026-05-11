@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -132,6 +133,33 @@ def evaluate(api_url: str, questions: list[str]) -> dict:
     return {"avg_faithfulness": avg, "questions": results}
 
 
+# ── Unit test gate ───────────────────────────────────────────────────────────
+
+def run_unit_tests() -> tuple[bool, str]:
+    """
+    Run the 358 unit/integration tests (excludes golden regression tests).
+    Returns (all_passed, summary_line).
+
+    Runs first after every parameter change — fast fail before the slow
+    4-minute faithfulness evaluation. A parameter that breaks any unit test
+    is reverted immediately regardless of faithfulness impact.
+    """
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest",
+            "tests/",
+            "--ignore=tests/test_golden_regression.py",
+            "-q", "--tb=no", "--no-header",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    output = (result.stdout + result.stderr).strip()
+    summary = output.splitlines()[-1] if output.splitlines() else "no output"
+    return result.returncode == 0, summary
+
+
 # ── Claude suggestion ─────────────────────────────────────────────────────────
 
 def ask_claude(
@@ -152,7 +180,9 @@ def ask_claude(
     history_text = ""
     if history:
         history_text = "\nPrevious iterations:\n" + "\n".join(
-            f"  - Set {h['param']}={h['value']}: score {h['before']:.3f} → {h['after']:.3f} ({'KEPT' if h['kept'] else 'REVERTED'})"
+            f"  - Set {h['param']}={h['value']}: "
+            + (f"REVERTED (broke unit tests)" if h.get("broke_tests") else
+               f"score {h['before']:.3f} → {h['after']:.3f} ({'KEPT' if h['kept'] else 'REVERTED no improvement'})")
             for h in history
         )
 
@@ -253,19 +283,40 @@ def run_tuner(api_url: str, max_iterations: int = 5) -> tuple[float, dict]:
             report_lines.append(f"**Result:** FAILED to apply — {e}\n")
             continue
 
-        # Re-evaluate
-        print("[Tuner] Re-evaluating…")
+        # ── Gate 1: unit tests (fast — ~58s) ─────────────────────────────────
+        print("[Tuner] Running 358 unit tests…")
+        tests_ok, test_summary = run_unit_tests()
+        print(f"[Tuner] Unit tests: {test_summary}")
+        report_lines.append(f"**Unit tests:** `{test_summary}`")
+
+        if not tests_ok:
+            print(f"[Tuner] Unit tests FAILED → reverting {param} → {old_value}")
+            report_lines.append("**Decision:** REVERT (unit tests broken) ✗\n")
+            current_params = apply_params(api_url, {param: old_value})
+            history.append({
+                "param": param, "value": value,
+                "before": best_score, "after": best_score,
+                "kept": False, "broke_tests": True,
+            })
+            no_improve_streak += 1
+            if no_improve_streak >= 2:
+                print("[Tuner] 2 consecutive failures. Stopping early.")
+                break
+            continue
+
+        # ── Gate 2: faithfulness evaluation (slow — ~4 min) ──────────────────
+        print("[Tuner] Unit tests passed. Evaluating faithfulness…")
         new_eval = evaluate(api_url, questions)
         new_score = new_eval["avg_faithfulness"]
         delta = new_score - best_score
-        print(f"[Tuner] Score: {best_score:.3f} → {new_score:.3f}  (Δ{delta:+.3f})")
-        report_lines.append(f"**Score:** `{best_score:.3f}` → `{new_score:.3f}` (Δ`{delta:+.3f}`)")
+        print(f"[Tuner] Faithfulness: {best_score:.3f} → {new_score:.3f}  (Δ{delta:+.3f})")
+        report_lines.append(f"**Faithfulness:** `{best_score:.3f}` → `{new_score:.3f}` (Δ`{delta:+.3f}`)")
 
         kept = new_score > best_score
         history.append({
             "param": param, "value": value,
             "before": best_score, "after": new_score,
-            "kept": kept,
+            "kept": kept, "broke_tests": False,
         })
 
         if kept:
@@ -276,7 +327,7 @@ def run_tuner(api_url: str, max_iterations: int = 5) -> tuple[float, dict]:
             no_improve_streak = 0
         else:
             print(f"[Tuner] No improvement → reverting {param} → {old_value}")
-            report_lines.append("**Decision:** REVERT ✗\n")
+            report_lines.append("**Decision:** REVERT (no improvement) ✗\n")
             current_params = apply_params(api_url, {param: old_value})
             no_improve_streak += 1
             if no_improve_streak >= 2:
@@ -293,7 +344,8 @@ def run_tuner(api_url: str, max_iterations: int = 5) -> tuple[float, dict]:
         f"| Final faithfulness    | {best_score:.3f} |",
         f"| Iterations run        | {len(history)} |",
         f"| Parameters kept       | {sum(1 for h in history if h['kept'])} |",
-        f"| Parameters reverted   | {sum(1 for h in history if not h['kept'])} |",
+        f"| Reverted (no improve) | {sum(1 for h in history if not h['kept'] and not h.get('broke_tests'))} |",
+        f"| Reverted (broke tests)| {sum(1 for h in history if h.get('broke_tests'))} |",
         f"\n**Final params:** `{json.dumps(current_params)}`",
     ]
 
