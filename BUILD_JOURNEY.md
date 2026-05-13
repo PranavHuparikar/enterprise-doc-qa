@@ -580,7 +580,7 @@ The system as it stands:
 - Context Recall: 0.58 → 0.71
 - Cache hit rate: ~34% (queries returning in <10ms)
 - Cost per query: ~$0.0005 (effective ~$0.00033 after cache)
-- Test coverage: ~65% on src/
+- Test coverage: 22% overall (intentional — GPU/Surya/Pinecone/Streamlit paths require live hardware; core logic modules are 90–100%)
 - CI run time: under 5 minutes (zero API cost)
 
 ---
@@ -618,7 +618,7 @@ The agent returned good answers for direct, well-formed queries, but had identif
 **Quality and observability:**
 - Citation quality: page number + section header in every source tag
 - Online RAGAS: 5% of live queries sampled and evaluated asynchronously; results in audit log
-- Golden dataset regression: 15 curated Q&A pairs across 5 query types, `@pytest.mark.slow` in CI
+- Golden dataset regression: 16 curated Q&A pairs across 5 query types; calls live API via POST /query (not in CI — requires running uvicorn server)
 
 ### Updated state
 
@@ -856,4 +856,94 @@ This is intentional. The orchestrator runs for 5–15 minutes on a single machin
 - Make changes that aren't reversible (every `apply_config_fix` is undoable with another call)
 
 This is a deliberate constraint. The orchestrator has enough autonomy to be useful (evaluate → diagnose → fix → verify) but not enough to cause irreversible damage (no code writes, limited fix count, config-only changes).
+
+---
+
+## Phase I: Autonomous Parameter Tuner
+
+Phase H's multi-agent orchestrator could diagnose and report problems but not close the loop — a human still had to read the report and manually tweak config values. Phase I adds the actuator: an autonomous hill-climbing tuner that adjusts config parameters, tests the change with two gates, and keeps or reverts automatically.
+
+---
+
+### The Core Idea
+
+The tuner treats the system like a black box with knobs. It turns a knob (PATCH /tuner/params), measures the output (average faithfulness across 16 golden questions), and decides whether to keep the turn or undo it. This is hill-climbing in config space — the same concept as hyperparameter optimisation but at the RAG system level.
+
+```
+baseline eval → Claude suggests param change → apply → Gate 1 (unit tests) → Gate 2 (faithfulness) → keep or revert → repeat
+```
+
+---
+
+### The Two-Gate Architecture
+
+A single gate (faithfulness only) would keep parameter changes that improve answer quality but break existing tests. This is unacceptable — a hidden correctness regression is worse than a quality gain.
+
+Two gates, applied in order:
+
+**Gate 1 — Unit tests (~58s, fast fail):**
+```bash
+pytest tests/ --ignore=tests/test_golden_regression.py -q --tb=no
+```
+If any of the 358 tests fail, revert immediately. Do not run Gate 2. A correctness regression is never worth a faithfulness improvement.
+
+**Gate 2 — Faithfulness (~4 min):**
+POST /query × 16 golden questions, average the `faithfulness_score` from each response. If the average improves over the current best, keep. Otherwise revert.
+
+The order matters: Gate 1 is 4× faster. Fast fail on correctness before spending 4 minutes on quality evaluation.
+
+---
+
+### The PATCH /tuner/params Endpoint
+
+The key enabler: parameter changes take effect instantly without server restart. The reason: every module imports `settings = get_settings()`. `get_settings()` uses Python's `@lru_cache`, so every module holds a reference to the **same** Settings object instance. `setattr(settings, 'hybrid_alpha', 0.7)` in the PATCH handler is immediately visible in `vector_store._alpha_merge()` and `enhanced_graph.py`.
+
+```python
+# Verified in Python shell:
+from src.core.config import get_settings
+s1, s2 = get_settings(), get_settings()
+s1 is s2          # True — same object
+s1.hybrid_alpha = 0.7
+s2.hybrid_alpha   # 0.7 — change propagates immediately
+```
+
+No restart. No downtime. The tuner can run 10 iterations while the server stays up and serving users.
+
+---
+
+### What Claude Decides
+
+Claude (claude-opus-4-7) sees the full decision context on each iteration:
+
+- Current parameter values
+- Average faithfulness score (e.g., 0.71)
+- The 5 lowest-scoring golden questions with their scores
+- Full history of what was tried: `enable_crag=True: 0.71 → 0.74 (KEPT)`, `hybrid_alpha=0.7: 0.74 → 0.72 (REVERTED no improvement)`, etc.
+- History also records `broke_tests` separately so Claude knows not to retry suggestions that broke correctness
+
+Claude responds with one JSON object: `{"param": "enable_contextual_compression", "value": true, "reason": "low-scoring questions contain long chunks with mixed relevance"}`. The tuner applies it.
+
+---
+
+### Tunable Parameters
+
+| Parameter | Default | Range | Effect |
+|-----------|---------|-------|--------|
+| `hybrid_alpha` | 0.5 | 0.0–1.0 | BM25 vs dense balance |
+| `retrieval_top_k` | 5 | 3–15 | Chunks passed to LLM |
+| `reranker_candidate_k` | 20 | 5–30 | Cross-encoder candidate pool |
+| `enable_crag` | False | bool | Grade/drop irrelevant chunks |
+| `enable_contextual_compression` | False | bool | Extract query-relevant excerpt per chunk |
+
+---
+
+### The Stopping Criterion
+
+The tuner stops after 2 consecutive non-improvements. This prevents wasting evaluation time on a local maximum. The rationale: if two different Claude suggestions both fail to improve, the current configuration is likely already near optimal for the current document set and golden questions.
+
+Usage:
+```bash
+python -m agents.tuner --iterations 5 --api http://localhost:8000
+```
+Each run writes `monitoring/reports/tuner_YYYYMMDD_HHMMSS.md` with the full decision log.
 

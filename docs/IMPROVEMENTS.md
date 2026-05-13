@@ -575,7 +575,7 @@ Off by default because float16 handling varies between libraries: some vector st
 
 **Problem:** No way to detect when a code change broke a specific capability that was working before.
 
-**Fix:** 15 curated Q&A pairs covering all pipeline capabilities and query types. Regression suite checks that each answer contains expected keywords. Runs in CI marked `@pytest.mark.slow` — skipped in fast CI, run weekly or on staging.
+**Fix:** 16 curated Q&A pairs covering all pipeline capabilities and query types (comparison, list, procedural, explanation, factual). Regression suite (50 tests total) calls POST /query on the live API — not imported in-process, because BGE-M3/PyTorch crashes under pytest on Windows. Keywords are calibrated to the LLM's actual vocabulary (e.g. "discard" not "filter", "indefinitely" not "infinite") using substring matching so inflected forms match.
 
 ---
 
@@ -862,14 +862,70 @@ The orchestrator's system prompt explicitly prefers this tool: "Use `run_paralle
 
 ---
 
+---
+
+## Phase I: Autonomous Parameter Tuner
+
+---
+
+### I-1: PATCH /tuner/params — Runtime Parameter Override
+**File:** `src/api/main.py`
+**Endpoints:** `GET /tuner/params`, `PATCH /tuner/params`
+
+**Problem:** Changing any retrieval parameter (hybrid_alpha, top_k, CRAG threshold) required editing `.env` and restarting the server — a 20–30 second interruption to test each value.
+
+**Fix:** A `_TUNABLE_PARAMS` registry of 5 parameters with type + range validation. `PATCH /tuner/params` calls `setattr(settings, name, value)` on the shared Settings singleton. Because `get_settings()` uses `@lru_cache`, every module holds a reference to the same object — `vector_store._alpha_merge()` and `enhanced_graph.py` see the change on the next request with zero restart.
+
+```python
+# All modules share the same object:
+s1, s2 = get_settings(), get_settings()
+s1 is s2  # True
+s1.hybrid_alpha = 0.7
+s2.hybrid_alpha   # 0.7 — immediately visible
+```
+
+**Interview talking point:** "I exploited Python's lru_cache behaviour — all modules hold a reference to the same Settings singleton. Mutating it in one place propagates instantly everywhere. No restart, no downtime, safe to use while serving users."
+
+---
+
+### I-2: Two-Gate Keep/Revert Logic
+**File:** `agents/tuner.py`
+
+**Problem:** A parameter change could improve faithfulness but break a unit test — a hidden correctness regression worse than any quality gain.
+
+**Fix:** Two gates, applied in order per iteration:
+
+- **Gate 1 (Unit tests, ~58s):** `pytest tests/ --ignore=golden_regression -q`. Any failure → revert immediately, skip Gate 2. Fast fail saves the 4-minute faithfulness eval on a broken change.
+- **Gate 2 (Faithfulness, ~4 min):** POST /query × 16 golden questions. Average faithfulness_score. Improved → KEEP. Not improved → REVERT.
+
+The tuner stops after 2 consecutive non-improvements (either gate).
+
+**Interview talking point:** "I run unit tests first — they're 4× faster than the faithfulness eval. If correctness breaks, I don't waste 4 minutes finding out quality improved. Correctness gate fires before quality gate."
+
+---
+
+### I-3: Claude as the Tuning Strategy
+**File:** `agents/tuner.py`
+
+**Problem:** How to decide which parameter to adjust and in which direction without exhaustive grid search.
+
+**Fix:** Claude (claude-opus-4-7) receives the current parameters, average faithfulness, the 5 lowest-scoring golden questions, and full iteration history (including whether previous suggestions broke tests). It returns one JSON suggestion: `{"param": "enable_crag", "value": true, "reason": "..."}`.
+
+The history distinguishes "reverted — no improvement" from "reverted — broke tests" so Claude avoids both categories of mistake. After 2 iterations Claude typically shifts strategy: if enabling CRAG didn't help, it tries adjusting `hybrid_alpha` or `retrieval_top_k`.
+
+**Interview talking point:** "Instead of grid search, I use Claude to suggest parameter changes based on which questions are failing and what's been tried. It's interpretable — I can read the reason — and converges faster than blind sampling for a 5-parameter space."
+
+---
+
 ## Updated Summary: Before vs After (All Phases)
 
-| Metric | Baseline | Phase 2 | Phase G |
-|--------|----------|---------|---------|
-| Context Recall | ~55–65% | ~75–85% | ~75–85% (unchanged) |
-| Retrieval Precision | ~60–70% | ~75–85% | ~75–85% (unchanged) |
-| Faithfulness | ~70% | ~85% | ~85% (unchanged) |
-| CRAG grading latency (5 chunks) | N/A | ~4000ms serial | ~800ms parallel |
-| Compression latency (5 chunks) | N/A | ~3500ms serial | ~700ms parallel |
-| Multi-agent diagnosis phase | N/A | N/A | ~50% faster (parallel) |
-| Multi-agent run resilience | N/A | N/A | Survives transient 429/529 |
+| Metric | Baseline | Phase 2 | Phase G | Phase I |
+|--------|----------|---------|---------|---------|
+| Context Recall | ~55–65% | ~75–85% | ~75–85% | Tuner-optimised |
+| Retrieval Precision | ~60–70% | ~75–85% | ~75–85% | Tuner-optimised |
+| Faithfulness | ~70% | ~85% | ~85% | Auto hill-climbed |
+| CRAG grading latency (5 chunks) | N/A | ~4000ms serial | ~800ms parallel | ~800ms (unchanged) |
+| Compression latency (5 chunks) | N/A | ~3500ms serial | ~700ms parallel | ~700ms (unchanged) |
+| Multi-agent diagnosis phase | N/A | N/A | ~50% faster (parallel) | (unchanged) |
+| Param change latency | Manual + restart | Manual + restart | Manual + restart | 0ms (PATCH endpoint) |
+| Tuning loop per iteration | Manual | Manual | Manual | ~5 min automated |

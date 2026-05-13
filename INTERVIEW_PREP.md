@@ -350,7 +350,7 @@ In our system, faithfulness is the metric I monitor most closely in the audit lo
 
 **Tier 4 — Manual exploratory testing:** Upload a known document, ask known questions, verify answers match ground truth. Done for every major change to the extraction pipeline.
 
-The CI pipeline runs Tier 1 and Tier 2 automatically on every push. Coverage is approximately 65% on the src/ directory — I prioritised the Phase 2 components which are the most complex and most likely to regress."
+The CI pipeline runs Tier 1 and Tier 2 automatically on every push. Overall coverage is 22% — that number looks low but is honest: `loader.py` (600 lines, GPU/Surya paths), `ui/app.py` (559 lines, Streamlit), `vector_store.py` (321 lines, live Pinecone) are 0–12% because they require hardware or live services. The core correctness modules — guardrails, BM25, config, state, semantic cache — are 90–100%. I can defend every uncovered line: it's either Streamlit UI, a CUDA path, or a live Pinecone call."
 
 ---
 
@@ -598,7 +598,7 @@ A: Twelve improvements across four areas:
 8. **URL ingestion** — `POST /ingest/url` fetches web pages, converts to Markdown, feeds the standard pipeline.
 9. **Citation quality** — page number + section header in every source tag.
 10. **Online RAGAS** — 5% of live queries evaluated asynchronously, results in audit log.
-11. **Golden dataset** — 15 curated Q&A pairs, regression suite in CI.
+11. **Golden dataset** — 16 curated Q&A pairs, regression suite runs against live API.
 12. **Query optimization enabled by default** — adaptive strategy selects the right technique per query type.
 
 ---
@@ -616,7 +616,11 @@ RRF: `score(d) = Σ 1/(k + rank(d))`, k=60. Only rank positions matter. A chunk 
 ---
 
 **Q: What is the golden dataset regression suite?**
-A: 15 curated Q&A pairs in `tests/golden_dataset.json` covering all five query types (comparison, list, procedural, explanation, factual) and all major pipeline features (HyDE, CRAG, RRF, step-back, multilingual, OCR, Vision). The regression suite (`tests/test_golden_regression.py`) runs the agent and checks that expected keywords appear in the answer. Marked `@pytest.mark.slow` — skipped in fast CI to avoid LLM cost, run in weekly or staging CI to catch regressions before users notice them.
+A: 16 curated Q&A pairs in `tests/golden_dataset.json` covering all five query categories (comparison, list, procedural, explanation, factual) and all major pipeline features (HyDE, CRAG, RRF, step-back, multilingual, OCR, Vision). The suite has three parametrised test functions × 16 cases + a RAGAS smoke test + a category coverage check = 50 tests total.
+
+Each test calls `POST /query` on the running API server and checks that expected keywords appear in the answer — for example, gd-002 ("What embedding model does this system use?") requires ["bge", "multilingual", "local", "baai"] all present in the response. This runs against the live server because BGE-M3 (PyTorch) crashes when loaded inside the pytest process on Windows — the HTTP boundary keeps the model in the uvicorn process and pytest just makes HTTP calls.
+
+The golden tests are the fitness function for the autonomous parameter tuner — every parameter change must pass all 50 golden tests (via faithfulness score improvement) to be kept.
 
 ---
 
@@ -789,6 +793,82 @@ It's disabled by default (`ENABLE_CONTEXTUAL_COMPRESSION=false`) because it adds
 
 ---
 
+---
+
+## 12. Autonomous Parameter Tuner
+
+---
+
+### "How does your system improve itself over time?"
+
+**One-line:** A hill-climbing agent uses the 16 golden questions' average faithfulness score as its fitness function and `PATCH /tuner/params` as its actuator — it adjusts one parameter per iteration, tests with two gates (unit tests first, faithfulness second), keeps if better, reverts if not.
+
+**Full answer:**
+"The tuner is in `agents/tuner.py`. It closes the eval→diagnose→tune→test→keep/revert loop that would otherwise require a human to run manually.
+
+**The loop per iteration:**
+```
+1. Claude sees: current params, baseline faithfulness, 5 worst-scoring questions, history of what worked/didn't
+2. Claude suggests: {"param": "enable_crag", "value": true, "reason": "3 questions fail due to irrelevant chunks"}
+3. Apply: PATCH /tuner/params {"params": {"enable_crag": true}}  — no server restart
+4. Gate 1 — unit tests (58s): pytest tests/ --ignore=golden_regression
+   → Any failure: revert immediately, skip Gate 2 entirely
+5. Gate 2 — faithfulness (4 min): POST /query × 16, average faithfulness_score
+   → Improved: KEEP, update best_score, continue
+   → Not improved: REVERT, increment no-improve streak
+6. Stop after 2 consecutive non-improvements or max_iterations
+```
+
+**Why two gates?** A parameter change could improve faithfulness but break a unit test — for example, setting `retrieval_top_k=3` makes answers more focused (better faithfulness) but breaks a BM25 ranking test that expects 5 results. The unit test gate (fast, ~58s) catches correctness regressions before wasting 4 minutes on the faithfulness evaluation.
+
+**Why no server restart?** All modules import `settings = get_settings()`. `get_settings()` uses `@lru_cache`, so every module holds a reference to the same Settings object. `setattr(settings, 'hybrid_alpha', 0.7)` in the PATCH handler propagates instantly to `vector_store._alpha_merge()` and `enhanced_graph.py` without restart.
+
+```python
+# Proof it works — verified in Python shell:
+from src.core.config import get_settings
+s1 = get_settings(); s2 = get_settings()
+s1 is s2  # True — same object
+s1.hybrid_alpha = 0.7
+s2.hybrid_alpha   # 0.7 — change immediately visible
+```
+
+**Tunable parameters:**
+| Parameter | Range | What it affects |
+|-----------|-------|----------------|
+| `hybrid_alpha` | 0.0–1.0 | BM25 vs dense balance (`final = alpha×dense + (1-alpha)×BM25`) |
+| `retrieval_top_k` | 3–15 | Chunks returned to LLM after reranking |
+| `reranker_candidate_k` | 5–30 | Cross-encoder candidate pool before top-k cut |
+| `enable_crag` | bool | Grade chunks relevant/irrelevant, drop bad ones |
+| `enable_contextual_compression` | bool | Extract only query-relevant excerpt per chunk |
+
+**What Claude decides:** Claude sees the lowest-scoring questions and their history. Example prompt context: 'gd-006 (CRAG question) scored 0.3 for 3 iterations — CRAG is disabled.' Claude's likely suggestion: enable CRAG. If CRAG was already tried and reverted, Claude sees that in the history and tries something else.
+
+**Output:** Each run writes `monitoring/reports/tuner_YYYYMMDD_HHMMSS.md` with a full decision log — what was tried, which gate it failed, what was kept."
+
+---
+
+### "Is this the same as hyperparameter tuning? How is it different?"
+
+**One-line:** Same concept — hill-climbing over a config space — but at the RAG system level instead of the model weight level, with faithfulness as the loss function instead of cross-entropy.
+
+**Full answer:**
+"The analogy to Optuna or Ray Tune is exact:
+
+| Optuna | RAG Tuner |
+|--------|-----------|
+| Objective function | Avg faithfulness across 16 golden questions |
+| Parameter space | `hybrid_alpha` [0,1], `top_k` [3,15], etc. |
+| Trial | One iteration: apply → test → score |
+| Pruner | Unit test gate — prune trials that break correctness |
+| Suggest algorithm | Claude's judgment from history |
+| Storage | `monitoring/reports/tuner_*.md` |
+
+The key difference: Optuna samples the parameter space algorithmically (TPE, CMA-ES). The tuner uses Claude to suggest — which means it can incorporate semantic reasoning ('the questions that fail are all about OCR-extracted text — try lowering the score threshold or enabling CRAG') rather than blind numerical sampling.
+
+For a portfolio project, this is the right approach — the parameter space is small (5 params) and Claude's suggestions are interpretable. For 50+ parameters, you'd use Optuna."
+
+---
+
 ### New one-liner talking points (add to Rapid-Fire section)
 
 - **CRAG**: "LLM grades each chunk relevant/irrelevant/ambiguous in parallel — irrelevant dropped, web search triggered if too few relevant survive"
@@ -798,3 +878,7 @@ It's disabled by default (`ENABLE_CONTEXTUAL_COMPRESSION=false`) because it adds
 - **AgentRunner retry**: "Three error classes (429, 529/503/502, connection error) retry with exponential backoff — long multi-agent runs survive transient API overloads"
 - **URL loader**: "Fetch → BeautifulSoup strip → chunk → embed — web pages ingested just like uploaded files via POST /ingest/url"
 - **Mock-transparent parallelization**: "Swapping a for-loop for ThreadPoolExecutor.map() doesn't break MagicMock side_effect lists — tests are implementation-agnostic"
+- **Autonomous tuner**: "Hill-climbing over 5 config params using faithfulness score as fitness function — two gates per iteration: unit tests (58s fast fail) then faithfulness eval (4 min)"
+- **Two-gate keep/revert**: "A param that improves faithfulness but breaks a unit test is reverted — correctness gate fires before quality gate"
+- **No-restart param update**: "PATCH /tuner/params mutates the shared Settings singleton via setattr() — all modules see the change instantly because lru_cache returns the same object"
+- **Tuner vs fine-tuning**: "Same concept — hill-climbing in config space — but at the system level, no gradient descent, fitness function is RAG faithfulness not cross-entropy"
