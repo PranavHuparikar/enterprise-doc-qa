@@ -86,6 +86,9 @@ celery>=5.3.0                          # distributed task queue for async ingest
 celery[redis]>=5.3.0                   # Redis transport for Celery broker + result backend
 flower>=2.0.0                          # Celery web monitor (optional; run separately)
 
+# ── Autonomous Tuner ─────────────────────────────────────────
+anthropic>=0.40.0                      # agents/tuner.py: Claude suggests parameter changes
+
 # ── Dev/Test ──────────────────────────────────────────────────
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
